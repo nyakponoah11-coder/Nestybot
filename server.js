@@ -2060,13 +2060,37 @@ async function sendAdminWhatsApp(text) {
       }
     }
 
+    let bSock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
+    if (!bSock && typeof agentSockets !== "undefined" && agentSockets.size > 0) {
+      for (const [_, aEntry] of agentSockets.entries()) {
+        if (aEntry?.ready && aEntry?.sock) {
+          bSock = aEntry.sock;
+          break;
+        }
+      }
+    }
+
     // Deliver strictly ONE alert per unique WhatsApp number (no duplicates)
     for (const target of adminTargets) {
       if (isBlockedNotificationTarget(target)) {
         console.log(`🚫 [DATA 1 NOTIFICATION BLOCKED] Suppressed admin WhatsApp alert to ${target}`);
         continue;
       }
-      await sendWhatsApp(target, text);
+      let deliveredViaBaileys = false;
+      if (bSock) {
+        try {
+          const clean = String(target).replace(/\D/g, "");
+          const jid = clean.includes("@") ? clean : `${clean}@s.whatsapp.net`;
+          await bSock.sendMessage(jid, { text });
+          deliveredViaBaileys = true;
+          console.log(`📤 [sendAdminWhatsApp] Delivered admin alert via Baileys to [${jid}]`);
+        } catch (bErr) {
+          console.warn(`⚠️ [sendAdminWhatsApp] Baileys send failed (${bErr.message}), falling back to sendWhatsApp...`);
+        }
+      }
+      if (!deliveredViaBaileys) {
+        await sendWhatsApp(target, text);
+      }
     }
   } catch (err) {
     console.error("Failed to send admin WhatsApp alert:", err.message);
@@ -2458,6 +2482,67 @@ async function getCachedGroupMetadata(jid) {
   return null;
 }
 
+let cachedWaWebVersion = null;
+let cachedWaWebVersionAt = 0;
+
+async function resolveLiveBaileysVersion(baileys) {
+  if (cachedWaWebVersion && Date.now() - cachedWaWebVersionAt < 6 * 60 * 60 * 1000) {
+    return cachedWaWebVersion;
+  }
+  try {
+    if (typeof baileys.fetchLatestWaWebVersion === "function") {
+      const live = await baileys.fetchLatestWaWebVersion();
+      if (Array.isArray(live?.version) && live.version.length === 3) {
+        cachedWaWebVersion = live.version;
+        cachedWaWebVersionAt = Date.now();
+        return cachedWaWebVersion;
+      }
+    }
+  } catch (_) { }
+  try {
+    if (typeof baileys.fetchLatestBaileysVersion === "function") {
+      const fallback = await baileys.fetchLatestBaileysVersion();
+      if (Array.isArray(fallback?.version) && fallback.version[2] > 1050000000) {
+        cachedWaWebVersion = fallback.version;
+        cachedWaWebVersionAt = Date.now();
+        return cachedWaWebVersion;
+      }
+    }
+  } catch (_) { }
+  return [2, 3000, 1056653580];
+}
+
+async function waitForBaileysPairingReady(sock, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    }, timeoutMs);
+    const handler = (u) => {
+      if (settled) return;
+      if (u?.qr || u?.connection === "open") {
+        settled = true;
+        cleanup();
+        setTimeout(resolve, 350);
+      } else if (u?.connection === "close") {
+        settled = true;
+        cleanup();
+        const errMsg = u?.lastDisconnect?.error?.message || "Connection Closed";
+        reject(new Error(errMsg));
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      try { sock.ev.off("connection.update", handler); } catch (_) { }
+    };
+    sock.ev.on("connection.update", handler);
+  });
+}
+
 async function initBaileysChannelClient(options = {}) {
   const { forceReset = false, requestPairForPhone = "" } = options;
   if (baileysChannelReady && baileysChannelSock && !forceReset && !requestPairForPhone) {
@@ -2506,11 +2591,7 @@ async function initBaileysChannelClient(options = {}) {
       return { ok: false, ready: false, needsPairing: true };
     }
 
-    let version = [2, 3000, 1043857760];
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      if (latest?.version) version = latest.version;
-    } catch (_) { }
+    const version = await resolveLiveBaileysVersion(baileys);
 
     const sock = makeWASocket({
       version,
@@ -2695,10 +2776,11 @@ async function initBaileysChannelClient(options = {}) {
       else if (cleanNum.length === 9) cleanNum = "233" + cleanNum;
       lastPairingOwnerPhone = cleanNum;
 
+      await waitForBaileysPairingReady(sock, 9000);
       let rawCode = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          await new Promise(r => setTimeout(r, attempt === 1 ? 3000 : 2500));
+          if (attempt > 1) await new Promise(r => setTimeout(r, 1500));
           rawCode = await sock.requestPairingCode(cleanNum);
           if (rawCode) break;
         } catch (pairErr) {
@@ -2825,11 +2907,7 @@ async function getOrInitAgentBaileysClient(rawPhone, options = {}) {
     return { ok: false, ready: false, needsPairing: true };
   }
 
-  let version = [2, 3000, 1043857760];
-  try {
-    const latest = await fetchLatestBaileysVersion();
-    if (latest?.version) version = latest.version;
-  } catch (_) { }
+  const version = await resolveLiveBaileysVersion(baileys);
 
   const entry = { sock: null, ready: false, connecting: true };
   agentSockets.set(cleanPhone, entry);
@@ -2951,7 +3029,7 @@ async function getOrInitAgentBaileysClient(rawPhone, options = {}) {
   });
 
   if (requestPair && !state.creds?.registered) {
-    await new Promise(r => setTimeout(r, 3000));
+    await waitForBaileysPairingReady(sock, 9000);
     const rawCode = await sock.requestPairingCode(cleanPhone);
     const formattedCode = rawCode?.match(/.{1,4}/g)?.join("-") || rawCode;
     return { ok: true, pairingCode: formattedCode, phone: cleanPhone };
@@ -3102,16 +3180,19 @@ async function postToWhatsAppChannel(messageText, options = {}) {
     }
   }
 
-  // 3. If not linked yet, queue the post AND automatically generate a 1-time 8-digit WhatsApp Pairing Code for the owner!
+  // 3. If not linked yet, queue the post AND only generate a pairing code if NO registered Baileys session exists (never wipe an existing session!)
   if (!directPosted) {
     pendingChannelPostQueue = cleanPost;
     const ownerTarget = options.ownerPhone || "233547100951";
-    try {
-      const pairRes = await initBaileysChannelClient({ forceReset: true, requestPairForPhone: ownerTarget });
-      if (pairRes?.pairingCode) {
-        pairingCode = pairRes.pairingCode;
-      }
-    } catch (_) { }
+    const hasExistingCreds = baileysChannelReady || fsChannel.existsSync(pathChannel.join(BAILEYS_AUTH_DIR, "creds.json"));
+    if (!hasExistingCreds) {
+      try {
+        const pairRes = await initBaileysChannelClient({ forceReset: false, requestPairForPhone: ownerTarget });
+        if (pairRes?.pairingCode) {
+          pairingCode = pairRes.pairingCode;
+        }
+      } catch (_) { }
+    }
   }
 
   if (!directPosted && options.deliverReadyCopyToPhone) {
@@ -19046,6 +19127,29 @@ app.post("/api/send-admin-alert", async (req, res) => {
         console.log(`🚫 [DATA 1 NOTIFICATION BLOCKED] /api/send-admin-alert suppressed for ${to}`);
         return res.json({ ok: true, suppressed: true });
       }
+
+      // Priority 1: Deliver directly via active Baileys socket to bypass Meta 24-hour window
+      let sock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
+      if (!sock && typeof agentSockets !== "undefined" && agentSockets.size > 0) {
+        for (const [_, aEntry] of agentSockets.entries()) {
+          if (aEntry?.ready && aEntry?.sock) {
+            sock = aEntry.sock;
+            break;
+          }
+        }
+      }
+      if (sock) {
+        try {
+          const clean = String(to).replace(/\D/g, "");
+          const jid = clean.includes("@") ? clean : (clean.startsWith("0") && clean.length === 10 ? "233" + clean.slice(1) + "@s.whatsapp.net" : `${clean}@s.whatsapp.net`);
+          const sent = await sock.sendMessage(jid, { text });
+          console.log(`📤 [/api/send-admin-alert] Delivered alert via Baileys to [${jid}]`);
+          return res.json({ ok: true, delivery: { ok: true, via: "baileys", jid, msgId: sent?.key?.id } });
+        } catch (bErr) {
+          console.warn(`⚠️ [/api/send-admin-alert] Baileys direct send error (${bErr.message}), falling back to Meta/sendWhatsApp...`);
+        }
+      }
+
       delivery = await sendWhatsApp(to, text);
     } else {
       delivery = await sendAdminWhatsApp(text);
