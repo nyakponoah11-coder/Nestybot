@@ -2489,10 +2489,11 @@ async function resolveLiveBaileysVersion(baileys) {
   if (cachedWaWebVersion && Date.now() - cachedWaWebVersionAt < 6 * 60 * 60 * 1000) {
     return cachedWaWebVersion;
   }
+  const MIN_VALID_REVISION = 1056653580;
   try {
     if (typeof baileys.fetchLatestWaWebVersion === "function") {
       const live = await baileys.fetchLatestWaWebVersion();
-      if (Array.isArray(live?.version) && live.version.length === 3) {
+      if (live?.isLatest && Array.isArray(live?.version) && live.version.length === 3 && live.version[2] >= MIN_VALID_REVISION) {
         cachedWaWebVersion = live.version;
         cachedWaWebVersionAt = Date.now();
         return cachedWaWebVersion;
@@ -2502,14 +2503,16 @@ async function resolveLiveBaileysVersion(baileys) {
   try {
     if (typeof baileys.fetchLatestBaileysVersion === "function") {
       const fallback = await baileys.fetchLatestBaileysVersion();
-      if (Array.isArray(fallback?.version) && fallback.version[2] > 1050000000) {
+      if (Array.isArray(fallback?.version) && fallback.version[2] >= MIN_VALID_REVISION) {
         cachedWaWebVersion = fallback.version;
         cachedWaWebVersionAt = Date.now();
         return cachedWaWebVersion;
       }
     }
   } catch (_) { }
-  return [2, 3000, 1056653580];
+  cachedWaWebVersion = [2, 3000, MIN_VALID_REVISION];
+  cachedWaWebVersionAt = Date.now();
+  return cachedWaWebVersion;
 }
 
 async function waitForBaileysPairingReady(sock, timeoutMs = 8000) {
