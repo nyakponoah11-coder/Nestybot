@@ -4085,6 +4085,7 @@ async function getAiConfig() {
   let copilotCustomInstructions = "";
   let copilotTriggerRules = "";
   let aiSystemInstructions = "";
+  let copilotLearnedCorrections = "";
 
   try {
     const { data: aiRows } = await supabase
@@ -4097,9 +4098,13 @@ async function getAiConfig() {
         "openai_api_key", "OPENAI_API_KEY", "openai_model",
         "ai_preferred_provider", "ai_provider", "primary_ai_provider", "active_ai_provider", "ai_support_enabled",
         "ai_model", "primary_ai_model",
-        "copilot_custom_instructions", "copilot_trigger_rules", "ai_system_instructions"
+        "copilot_custom_instructions", "copilot_trigger_rules", "ai_system_instructions", "copilot_learned_corrections"
       ]);
-    const aiMap = Object.fromEntries((aiRows || []).map(r => [r.key, cleanApiKey(r.value)]));
+    const rawTextKeys = new Set(["copilot_custom_instructions", "copilot_trigger_rules", "ai_system_instructions", "copilot_learned_corrections"]);
+    const aiMap = Object.fromEntries((aiRows || []).map(r => [
+      r.key,
+      rawTextKeys.has(r.key) ? String(r.value || "").trim() : cleanApiKey(r.value)
+    ]));
 
     if (!groqKey) groqKey = aiMap.groq_api_key || aiMap.GROQ_API_KEY || aiMap.ai_groq_api_key || "";
     if (!geminiKey) geminiKey = aiMap.gemini_api_key || aiMap.GEMINI_API_KEY || aiMap.VITE_GEMINI_API_KEY || aiMap.ai_gemini_api_key || "";
@@ -4131,6 +4136,7 @@ async function getAiConfig() {
     copilotCustomInstructions = aiMap.copilot_custom_instructions || "";
     copilotTriggerRules = aiMap.copilot_trigger_rules || "";
     aiSystemInstructions = aiMap.ai_system_instructions || "";
+    copilotLearnedCorrections = aiMap.copilot_learned_corrections || "";
 
     if (!geminiKey && openAiKey && /^(AIza|AQ\.)/.test(openAiKey)) {
       geminiKey = openAiKey;
@@ -4154,7 +4160,8 @@ async function getAiConfig() {
     openAiModel,
     copilotCustomInstructions,
     copilotTriggerRules,
-    aiSystemInstructions
+    aiSystemInstructions,
+    copilotLearnedCorrections
   };
   lastConfigFetchTime = now;
   return cachedAiConfig;
@@ -14047,12 +14054,82 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
 
         if (ruleToSave) {
           try {
-            const { data: sRow } = await supabase
+            const { data: sRows } = await supabase
               .from("settings")
+              .select("key, value")
+              .in("key", ["copilot_learned_corrections", "copilot_custom_instructions"]);
+            const sMap = Object.fromEntries((sRows || []).map(r => [r.key, String(r.value || "").trim()]));
+            const dateTag = new Date().toISOString().slice(0, 10);
+            const newBullet = `• [${dateTag}] ${ruleToSave}`;
+
+            const prevLearned = sMap.copilot_learned_corrections || "";
+            const updatedLearned = prevLearned.includes(ruleToSave)
+              ? prevLearned
+              : (prevLearned ? `${prevLearned}\n${newBullet}` : newBullet).split("\n").slice(-50).join("\n");
+
+            const prevCustom = sMap.copilot_custom_instructions || "";
+            const updatedCustom = prevCustom.includes(ruleToSave)
+              ? prevCustom
+              : (prevCustom ? `${prevCustom}\n${newBullet}` : newBullet);
+
+            await supabase.from("settings").upsert([
+              { key: "copilot_learned_corrections", value: updatedLearned, updated_at: new Date().toISOString() },
+              { key: "copilot_custom_instructions", value: updatedCustom, updated_at: new Date().toISOString() },
+            ], { onConflict: "key" });
+
+            lastConfigFetchTime = 0;
+            return sendWhatsApp(
+              from,
+              `✅ *Saved to Permanent Memory, my love!* 🧠❤️\n\n📌 *Rule Learned:* "${ruleToSave}"\n\nI have locked this permanently into my database instructions — even after restarts, I will never repeat that mistake again!`
+            );
           } catch (trainErr) {
             console.error("Failed saving WhatsApp training directive:", trainErr);
             return sendWhatsApp(from, `⚠️ Could not save training to database: ${trainErr.message}`);
           }
+        }
+      }
+
+      // ── 0B. VIEW OR CLEAR LEARNED RULES ──
+      if (/^(?:what\s+have\s+you\s+learned|show\s+learned\s+rules|list\s+learned\s+rules|learned\s+rules|my\s+rules)$/i.test(cleanInput.trim())) {
+        const cfg = await getAiConfig();
+        const rules = (cfg.copilotLearnedCorrections || cfg.copilotCustomInstructions || "").trim();
+        return sendWhatsApp(
+          from,
+          rules
+            ? `🧠 *MY PERMANENT LEARNED CORRECTIONS & RULES:*\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n${rules}`
+            : `ℹ️ No custom learned corrections saved yet. Anytime you correct me (e.g. "don't do that again", "from now on...", or "no, do X instead"), I automatically save it forever!`
+        );
+      }
+      if (/^(?:clear\s+learned\s+rules|reset\s+learned\s+rules)$/i.test(cleanInput.trim())) {
+        await supabase.from("settings").delete().eq("key", "copilot_learned_corrections");
+        lastConfigFetchTime = 0;
+        return sendWhatsApp(from, `🧹 *Cleared learned corrections log.*`);
+      }
+
+      // ── 0C. AUTOMATIC NATURAL CORRECTION SELF-LEARNING (NO SPECIAL KEYWORDS REQUIRED) ──
+      const isNaturalCorrection =
+        cleanInput.length >= 10 &&
+        cleanInput.length <= 450 &&
+        /\b(?:that'?s\s+wrong|you\s+are\s+wrong|you'?re\s+wrong|you\s+made\s+a\s+mistake|stop\s+doing|don'?t\s+ever|never\s+(?:send|post|do|say|reply|mark|touch|change)|i\s+told\s+you|how\s+many\s+times|not\s+like\s+that|next\s+time\s+(?:don'?t|always|make\s+sure|do)|always\s+remember|why\s+did\s+you\s+(?:do|send|say|post))\b/i.test(cleanInput);
+
+      if (isNaturalCorrection) {
+        try {
+          const lastAssist = [...history].reverse().find(h => h.role === "assistant" && h.text);
+          const priorCtx = lastAssist?.text ? ` (After Co-Pilot said: "${lastAssist.text.slice(0, 100).replace(/\n+/g, " ")}...")` : "";
+          const learnedLine = `• [${new Date().toISOString().slice(0, 10)}] Owner Correction: "${cleanInput.trim()}"${priorCtx}`;
+          const { data: lRow } = await supabase.from("settings").select("value").eq("key", "copilot_learned_corrections").maybeSingle();
+          const prev = String(lRow?.value || "").trim();
+          if (!prev.includes(cleanInput.trim())) {
+            const nextVal = (prev ? `${prev}\n${learnedLine}` : learnedLine).split("\n").slice(-50).join("\n");
+            await supabase.from("settings").upsert(
+              [{ key: "copilot_learned_corrections", value: nextVal, updated_at: new Date().toISOString() }],
+              { onConflict: "key" }
+            );
+            lastConfigFetchTime = 0;
+            console.log(`🧠 [AUTO-LEARNED OWNER CORRECTION]: ${learnedLine}`);
+          }
+        } catch (autoLearnErr) {
+          console.warn("Auto-learn correction warning:", autoLearnErr.message);
         }
       }
 
@@ -15299,6 +15376,9 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
           (boostLiveContext ? `\n${boostLiveContext}` : "") +
           (liveCornerDiagnosticsCtx ? `\n${liveCornerDiagnosticsCtx}\n` : "");
 
+        if (aiConfig.copilotLearnedCorrections) {
+          ownerSystemPrompt += `\n\n🚨 OWNER'S PERMANENT LEARNED CORRECTIONS & MISTAKES TO NEVER REPEAT (HIGHEST OVERRIDE PRIORITY — OBEY STRICTLY!):\n${aiConfig.copilotLearnedCorrections}\n`;
+        }
         if (aiConfig.copilotCustomInstructions) {
           ownerSystemPrompt += `\n\nADMIN CO-PILOT CUSTOM INSTRUCTIONS (CONFIGURED ON WEBSITE):\n${aiConfig.copilotCustomInstructions}\n`;
         }
