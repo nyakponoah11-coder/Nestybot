@@ -4854,57 +4854,85 @@ async function updateOrderDeliveryStatusSafely(ref, newStatus) {
   const cleanRef = String(ref || "").replace(/[*_#`"']/g, "").trim();
   if (!cleanRef) return null;
 
-  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanRef);
-  const filter = isUuid
-    ? `reference.ilike.%${cleanRef}%,datamart_reference.ilike.%${cleanRef}%,id.eq.${cleanRef}`
-    : `reference.ilike.%${cleanRef}%,datamart_reference.ilike.%${cleanRef}%`;
-
   try {
-    // 1. Check & update in orders table (append [manual_override] to prevent background delivery watchers from reverting)
-    let existingNotes = "";
-    try {
-      const { data: nRow } = await supabase.from("orders").select("notes").or(filter).maybeSingle();
-      existingNotes = String(nRow?.notes || "");
-    } catch (_) { }
+    let matchedOrd = null;
+    const digitsOnly = cleanRef.replace(/\D/g, "");
+    const isGhanaPhone = /^(0[2357]\d{8}|233[2357]\d{8})$/.test(digitsOnly);
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanRef);
 
-    const manualNotes = existingNotes.includes("[manual_override]")
-      ? existingNotes
-      : (existingNotes ? `${existingNotes} [manual_override]` : "[manual_override]");
-
-    const updatePayload = {
-      delivery_status: newStatus,
-      status: newStatus,
-      notes: manualNotes,
-      updated_at: new Date().toISOString()
-    };
-    if (newStatus === "delivered" || newStatus === "completed") {
-      updatePayload.datamart_status = "completed";
+    if (/^(latest|last|recent)$/i.test(cleanRef)) {
+      const { data: rows } = await supabase
+        .from("orders")
+        .select("id, reference, notes")
+        .eq("payment_status", "paid")
+        .order("created_at", { ascending: false })
+        .limit(1);
+      matchedOrd = rows?.[0] || null;
+    } else if (isGhanaPhone) {
+      const tail9 = digitsOnly.slice(-9);
+      const { data: rows } = await supabase
+        .from("orders")
+        .select("id, reference, notes, payment_status")
+        .or(`recipient_phone.ilike.%${tail9}%,phone_number.ilike.%${tail9}%`)
+        .order("created_at", { ascending: false })
+        .limit(5);
+      if (Array.isArray(rows) && rows.length > 0) {
+        matchedOrd = rows.find(r => r.payment_status === "paid") || rows[0];
+      }
+    } else {
+      const filter = isUuid
+        ? `reference.ilike.%${cleanRef}%,datamart_reference.ilike.%${cleanRef}%,id.eq.${cleanRef}`
+        : `reference.ilike.%${cleanRef}%,datamart_reference.ilike.%${cleanRef}%`;
+      const { data: rows } = await supabase
+        .from("orders")
+        .select("id, reference, notes")
+        .or(filter)
+        .order("created_at", { ascending: false })
+        .limit(1);
+      matchedOrd = rows?.[0] || null;
     }
 
-    const { data: ord } = await supabase
-      .from("orders")
-      .update(updatePayload)
-      .or(filter)
-      .select("id, reference, recipient_phone, network, capacity, amount, notes, agent_id, base_price, created_at")
-      .maybeSingle();
+    if (matchedOrd) {
+      const existingNotes = String(matchedOrd.notes || "");
+      const manualNotes = existingNotes.includes("[manual_override]")
+        ? existingNotes
+        : (existingNotes ? `${existingNotes} [manual_override]` : "[manual_override]");
 
-    if (ord) {
-      if (ord.reference) {
-        try {
-          await supabase
-            .from("agent_orders")
-            .update({
-              delivery_status: newStatus,
-              status: newStatus,
-              updated_at: new Date().toISOString()
-            })
-            .or(`reference.eq.${ord.reference},id.eq.${ord.reference}`);
-        } catch (_) { }
+      const updatePayload = {
+        delivery_status: newStatus,
+        status: newStatus,
+        notes: manualNotes,
+        updated_at: new Date().toISOString()
+      };
+      if (newStatus === "delivered" || newStatus === "completed") {
+        updatePayload.datamart_status = "completed";
       }
-      if (newStatus === "delivered") {
-        notifyOrderDelivered(ord).catch(err => console.warn("notifyOrderDelivered error:", err.message));
+
+      const { data: ord } = await supabase
+        .from("orders")
+        .update(updatePayload)
+        .eq("id", matchedOrd.id)
+        .select("id, reference, recipient_phone, network, capacity, amount, notes, agent_id, base_price, created_at")
+        .maybeSingle();
+
+      if (ord) {
+        if (ord.reference) {
+          try {
+            await supabase
+              .from("agent_orders")
+              .update({
+                delivery_status: newStatus,
+                status: newStatus,
+                updated_at: new Date().toISOString()
+              })
+              .or(`reference.eq.${ord.reference},id.eq.${ord.reference}`);
+          } catch (_) { }
+        }
+        if (newStatus === "delivered") {
+          notifyOrderDelivered(ord).catch(err => console.warn("notifyOrderDelivered error:", err.message));
+        }
+        return { table: "orders", reference: ord.reference, phone: ord.recipient_phone, data: ord };
       }
-      return { table: "orders", reference: ord.reference, phone: ord.recipient_phone, data: ord };
     }
 
     // 2. Check & update in service_orders table
@@ -6065,17 +6093,21 @@ async function executeOwnerDirectAction(type, payload = {}) {
       if (payload.reference) refs.push(payload.reference);
       if (payload.ref) refs.push(payload.ref);
       if (payload.order_id) refs.push(payload.order_id);
+      if (payload.phone) refs.push(payload.phone);
+      if (payload.recipient_phone) refs.push(payload.recipient_phone);
       if (Array.isArray(payload.orders)) refs.push(...payload.orders);
       if (Array.isArray(payload.references)) refs.push(...payload.references);
-      const targetStatus = payload.delivery_status || payload.status || "delivered";
+      if (Array.isArray(payload.phones)) refs.push(...payload.phones);
+      if (refs.length === 0) refs.push("latest");
+      const targetStatus = String(payload.delivery_status || payload.to_status || payload.status || "delivered").toLowerCase().trim();
       const updated = [];
       for (const r of refs) {
-        const ok = await updateOrderDeliveryStatusSafely(r, targetStatus);
-        if (ok) updated.push(r);
+        const resOrd = await updateOrderDeliveryStatusSafely(r, targetStatus);
+        if (resOrd) updated.push(resOrd.reference || r);
       }
       return updated.length > 0
         ? `Order(s) ${updated.join(", ")} marked as ${targetStatus.toUpperCase()} live in the database!`
-        : `Delivery status updated to ${targetStatus.toUpperCase()}.`;
+        : `Could not find matching order for "${refs.join(", ")}".`;
     }
 
     // 2. Update Order Payment Status
@@ -15346,8 +15378,10 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
           "      - When owner asks to view a ticket conversation (e.g. 'view ticket TKT-179538'): output [EXECUTE_ACTION: {\"type\": \"rezolv_view_ticket\", \"ticketId\": \"TKT-179538\"}].\n" +
           "      - When owner asks to reply to a customer on Rezolv (e.g. 'reply to TKT-179538 Hello, your order has been delivered'): output [EXECUTE_ACTION: {\"type\": \"rezolv_reply\", \"ticketId\": \"TKT-179538\", \"message\": \"...\"}].\n" +
           "      - When owner asks to resolve/close a ticket (e.g. 'close ticket TKT-179538'): output [EXECUTE_ACTION: {\"type\": \"rezolv_close\", \"ticketId\": \"TKT-179538\"}].\n" +
-          "  22. BULK ORDER STATUS UPDATES: When the owner commands to update all orders of a certain status at once (e.g. 'mark all processing orders as delivered', 'mark all failed orders as delivered', 'mark failed orders as delivered', 'update all processing orders to delivered', 'mark all processing as completed', 'set all pending orders to delivered'):\n" +
-          "      - Output [EXECUTE_ACTION: {\"type\": \"bulk_update_orders\", \"from_status\": \"processing\", \"to_status\": \"delivered\"}]. (Adjust from_status to 'processing', 'failed', 'pending', etc., and to_status to 'delivered', 'failed', 'cancelled', etc. based on the command).\n" +
+          "  22. NATURAL CONVERSATIONAL ORDER STATUS UPDATES (SINGLE, BY PHONE, CONTEXTUAL, OR BULK — NO STRICT COMMAND NEEDED!):\n" +
+          "      - The owner NEVER needs to type rigid commands! Whenever he speaks naturally (e.g. '0541234567 is delivered', 'update 0541234567 order to delivered', 'that order has landed', 'make WS-T5MF7KM delivered', 'put it as failed', 'mark those two orders delivered', 'change the last order to delivered'):\n" +
+          "        • For a single or multiple orders by Reference OR Phone Number OR 'latest' (or orders mentioned earlier in chat): Output [EXECUTE_ACTION: {\"type\": \"update_order_status\", \"orders\": [\"WS-...\" or \"054...\" or \"latest\"], \"status\": \"delivered\"}].\n" +
+          "        • For all orders of a status at once (e.g. 'all processing orders are delivered', 'put failed orders as delivered'): Output [EXECUTE_ACTION: {\"type\": \"bulk_update_orders\", \"from_status\": \"processing\", \"to_status\": \"delivered\"}].\n" +
           "  FULL EXECUTIVE AUTHORITY: Whenever the verified owner commands an action, execute it immediately by appending [EXECUTE_ACTION: {\"type\": \"update_order_status\"|\"bulk_update_orders\"|\"update_payment_status\"|\"update_announcement\"|\"update_setting\"|\"retry_order\"|\"resync_order\"|\"send_sms\"|\"broadcast_sms\"|\"toggle_stock\"|\"update_product_price\"|\"resolve_support_chat\"|\"update_service_status\"|\"generate_vouchers\"|\"toggle_free_data\"|\"change_theme_color\"|\"credit_agent\"|\"debit_agent\"|\"set_agent_status\"|\"list_agents\"|\"dispatch_datamart_bundle\"|\"diagnose_system\"|\"fix_all_anomalies\"|\"inspect_codebase\"|\"post_to_channel\"|\"query_boost_balance\"|\"set_boost_provider_markup\"|\"set_all_agents_boost_markup\"|\"query_boost_orders\"|\"datamart_delivery_check\"|\"datamart_search_customer\"|\"datamart_retry_order\"|\"datamart_refund_order\"|\"rezolv_tickets\"|\"rezolv_view_ticket\"|\"rezolv_reply\"|\"rezolv_close\"|\"send_customer_message\", ...}] at the end of your reply.\n" +
           "  Sensitive to security: NEVER output database secrets, raw API tokens, or passwords.\n" +
           "- WHATSAPP FORMATTING RULES (CRITICAL):\n" +
@@ -16545,7 +16579,11 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
         return sendWhatsApp(from, `✅ *ACTION COMPLETED BOSS!*\n\n💰 Order *${targetRef}* payment status has been updated to *${targetPaymentStatus.toUpperCase()}* live in the database!`);
       }
 
-      const hasUpdateIntent = /\b(update|mark|set|change)\b/i.test(cmdText) && /\b(delivered|failed|processing|pending|waiting|cancelled|refunded|completed|delivery status|status)\b/i.test(cmdText);
+      const isQuestionMsg = /\?$/.test(cmdText.trim()) || /^(is|was|are|did|has|have|what|why|how|when|where|check|show|find|verify)\b/i.test(cmdText.trim());
+      const hasUpdateIntent = !isQuestionMsg && (
+        /\b(update|mark|set|change|make|put|move|switch)\b/i.test(cmdText) ||
+        /\b(is\s+now|has\s+been|is\s+already|already)\b/i.test(cmdText)
+      ) && /\b(delivered|failed|processing|pending|waiting|cancelled|refunded|completed|delivery status|status)\b/i.test(cmdText);
 
       // Direct Action Command: Bulk Update Orders Status (e.g. "mark all processing orders as delivered", "failed to processing")
       const bulkOrderMatch1 = orderRefsInText.length === 0 && cmdText.match(/(?:(?:mark|update|set|change|move|switch)\s+)?(?:all\s+)?(processing|failed|pending|waiting)\s*(?:orders?|bundles?|data)?\s*(?:as|to|->)\s*(delivered|completed|processing|failed|cancelled|refunded)/i);
@@ -16604,15 +16642,16 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
         );
       }
 
-      const statusWords = "(?:delivered|processing|pending|failed|cancelled|refunded)";
-      const statusFirstCmdMatch = cmdText.match(
-        new RegExp(`(?:mark|set|update|change)\\s+(?:the\\s+)?(?:order\\s+)?(?:to\\s+|as\\s+)?(${statusWords})\\s+(?:for\\s+)?(?:order\\s+)?([A-Za-z0-9_-]{4,35})`, "i")
+      const statusWords = "(?:delivered|completed|processing|pending|failed|cancelled|refunded)";
+      const statusFirstCmdMatch = !isQuestionMsg && cmdText.match(
+        new RegExp(`(?:mark|set|update|change|make|put)\\s+(?:the\\s+)?(?:order\\s+)?(?:to\\s+|as\\s+|on\\s+)?(${statusWords})\\s+(?:for\\s+)?(?:order\\s+)?([A-Za-z0-9_-]{4,35})`, "i")
       );
-      const refFirstCmdMatch = cmdText.match(
-        new RegExp(`(?:mark|set|update|change)\\s+(?:the\\s+)?(?:order\\s+)?([A-Za-z0-9_-]{4,35})\\s+(?:to\\s+|as\\s+)?\\s*(${statusWords})`, "i")
+      const refFirstCmdMatch = !isQuestionMsg && (
+        cmdText.match(new RegExp(`(?:mark|set|update|change|make|put)\\s+(?:the\\s+)?(?:order\\s+)?(?:for\\s+)?([A-Za-z0-9_-]{4,35})(?:\\s+order)?\\s+(?:to\\s+|as\\s+|on\\s+|is\\s+)?\\s*(${statusWords})`, "i")) ||
+        cmdText.match(new RegExp(`^(?:order\\s+)?([A-Za-z0-9_-]{5,35})(?:\\s+order)?\\s+(?:is|is\\s+now|has\\s+been|is\\s+already)\\s+(${statusWords})\\b`, "i"))
       );
-      const orderNoRefCmdMatch = cmdText.match(
-        new RegExp(`(?:mark|set|update|change)\\s+(?:the\\s+)?(?:latest\\s+)?order\\s+(?:to\\s+|as\\s+)?(${statusWords})$`, "i")
+      const orderNoRefCmdMatch = !isQuestionMsg && cmdText.match(
+        new RegExp(`(?:mark|set|update|change|make|put)\\s+(?:the\\s+)?(?:(?:latest|last|recent)\\s+)?order\\s+(?:to\\s+|as\\s+|on\\s+)?(${statusWords})$`, "i")
       );
 
       if (statusFirstCmdMatch || refFirstCmdMatch || orderNoRefCmdMatch) {
@@ -16627,24 +16666,21 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
           targetStatus = extractStatusFromText(refFirstCmdMatch[2]) || refFirstCmdMatch[2].toLowerCase().trim();
         } else if (orderNoRefCmdMatch) {
           targetStatus = extractStatusFromText(orderNoRefCmdMatch[1]) || orderNoRefCmdMatch[1].toLowerCase().trim();
-          try {
-            const { data: latestOrd } = await supabase
-              .from("orders")
-              .select("reference")
-              .order("created_at", { ascending: false })
-              .limit(1)
-              .maybeSingle();
-            if (latestOrd?.reference) targetRef = latestOrd.reference;
-          } catch (_) { }
-          if (!targetRef) {
-            return sendWhatsApp(from, `⚠️ Boss, please specify the order reference code (e.g. *mark order to ${targetStatus} WS-XXXX*).`);
-          }
+          targetRef = "latest";
         }
 
         if (targetRef && targetStatus) {
-          await updateOrderDeliveryStatusSafely(targetRef, targetStatus);
-          await syncActionToSite("update_order_status", { reference: targetRef, delivery_status: targetStatus });
-          return sendWhatsApp(from, `✅ *ACTION COMPLETED BOSS!*\n\n📦 Order *${targetRef}* has been marked as *${targetStatus.toUpperCase()}* live in the database! (Manual override locked 🔒)`);
+          const updRes = await updateOrderDeliveryStatusSafely(targetRef, targetStatus);
+          const resolvedRef = updRes?.reference || targetRef;
+          if (!updRes?.data && targetRef === "latest") {
+            return sendWhatsApp(from, `⚠️ Boss, I couldn't find a recent order to update. Tell me the phone number or order reference and I'll update it right away!`);
+          }
+          if (!updRes?.data && updRes?.table === "orders") {
+            return sendWhatsApp(from, `⚠️ Boss, I couldn't find any order matching *"${targetRef}"* (by reference or phone number). Double-check the number/ref for me!`);
+          }
+          await syncActionToSite("update_order_status", { reference: resolvedRef, delivery_status: targetStatus });
+          const phoneSuffix = updRes?.phone ? ` (${updRes.phone})` : "";
+          return sendWhatsApp(from, `✅ *ACTION COMPLETED BOSS!*\n\n📦 Order *${resolvedRef}*${phoneSuffix} has been marked as *${targetStatus.toUpperCase()}* live in the database! (Manual override locked 🔒)`);
         }
       }
 
