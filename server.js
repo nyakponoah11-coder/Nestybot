@@ -1488,8 +1488,24 @@ SEND WHATSAPP
 
 const botSentMessageIds = new Set();
 const processedIncomingMessageIds = new Map();
+const pendingAdminMetaAlerts = new Map();
 
-async function sendWhatsApp(to, text) {
+function getActiveAdminBaileysSock() {
+  if (baileysChannelSock && (baileysChannelReady || baileysChannelSock.user?.id)) {
+    return baileysChannelSock;
+  }
+  if (typeof agentSockets !== "undefined" && agentSockets.size > 0) {
+    for (const [_, aEntry] of agentSockets.entries()) {
+      if ((aEntry?.ready || aEntry?.sock?.user?.id) && aEntry?.sock) {
+        return aEntry.sock;
+      }
+    }
+  }
+  return null;
+}
+
+async function sendWhatsApp(to, text, options = {}) {
+  const metaOnly = Boolean(options?.metaOnly);
   if (!to) {
     console.warn("⚠️ [sendWhatsApp] Aborting: 'to' recipient is empty or undefined!");
     return { ok: false, error: "Empty recipient" };
@@ -1606,15 +1622,11 @@ async function sendWhatsApp(to, text) {
     }
 
     if (!token || !phoneId) {
-      let sock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
-      if (!sock && typeof agentSockets !== "undefined" && agentSockets.size > 0) {
-        for (const [_, aEntry] of agentSockets.entries()) {
-          if (aEntry?.ready && aEntry?.sock) {
-            sock = aEntry.sock;
-            break;
-          }
-        }
+      if (metaOnly) {
+        console.warn("⚠️ [sendWhatsApp metaOnly] Meta credentials missing, refusing to use personal Admin Baileys for customer:", to);
+        return { ok: false, error: "Meta WhatsApp credentials missing" };
       }
+      let sock = getActiveAdminBaileysSock();
       if (sock && formattedTo) {
         try {
           const cleanDigits = formattedTo.replace(/\D/g, "");
@@ -1682,7 +1694,8 @@ async function sendWhatsApp(to, text) {
         msgPayload.to = formattedTo;
       }
 
-      await axios.post(
+      let lastMsgId = null;
+      const metaRes = await axios.post(
         `https://graph.facebook.com/v20.0/${phoneId}/messages`,
         msgPayload,
         {
@@ -1693,25 +1706,31 @@ async function sendWhatsApp(to, text) {
           timeout: 10000
         }
       );
+      lastMsgId = metaRes?.data?.messages?.[0]?.id || null;
+      if (lastMsgId && options?.trackAdminFallback) {
+        pendingAdminMetaAlerts.set(lastMsgId, { to: formattedTo, text: chunk, at: Date.now() });
+        if (pendingAdminMetaAlerts.size > 300) {
+          const firstKey = pendingAdminMetaAlerts.keys().next().value;
+          if (firstKey) pendingAdminMetaAlerts.delete(firstKey);
+        }
+      }
       if (chunks.length > 1) {
         await new Promise(r => setTimeout(r, 600));
+      }
+      if (chunks.length === 1) {
+        return { ok: true, via: "meta", msgId: lastMsgId };
       }
     }
     return { ok: true, via: "meta" };
   } catch (e) {
     console.error(`WA ERROR sending to [${to}] via Meta:`, e.response?.data || e.message);
+    if (metaOnly) {
+      return { ok: false, error: e.response?.data?.error?.message || e.message };
+    }
     try {
       const cleanDigits = (formattedTo || String(to)).replace(/\D/g, "");
       const targetBaileysJid = cleanDigits.includes("@") ? cleanDigits : `${cleanDigits}@s.whatsapp.net`;
-      let sock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
-      if (!sock && typeof agentSockets !== "undefined" && agentSockets.size > 0) {
-        for (const [_, aEntry] of agentSockets.entries()) {
-          if (aEntry?.ready && aEntry?.sock) {
-            sock = aEntry.sock;
-            break;
-          }
-        }
-      }
+      let sock = getActiveAdminBaileysSock();
       if (sock) {
         await sock.sendMessage(targetBaileysJid, { text: safeText || String(text || "") });
         console.log(`📤 [sendWhatsApp] Fallback delivered via Baileys to [${targetBaileysJid}]`);
@@ -2060,36 +2079,27 @@ async function sendAdminWhatsApp(text) {
       }
     }
 
-    let bSock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
-    if (!bSock && typeof agentSockets !== "undefined" && agentSockets.size > 0) {
-      for (const [_, aEntry] of agentSockets.entries()) {
-        if (aEntry?.ready && aEntry?.sock) {
-          bSock = aEntry.sock;
-          break;
-        }
-      }
-    }
-
-    // Deliver strictly ONE alert per unique WhatsApp number (no duplicates)
+    // Deliver strictly ONE alert per unique WhatsApp number:
+    // Priority 1: Official Bot (Meta Cloud API) so Admin receives a real incoming push notification from the Bot!
+    // Automatic Fallback: If Meta fails synchronously OR reports 24-hr window expiry asynchronously via webhook, Baileys delivers it!
     for (const target of adminTargets) {
       if (isBlockedNotificationTarget(target)) {
         console.log(`🚫 [DATA 1 NOTIFICATION BLOCKED] Suppressed admin WhatsApp alert to ${target}`);
         continue;
       }
-      let deliveredViaBaileys = false;
-      if (bSock) {
-        try {
-          const clean = String(target).replace(/\D/g, "");
-          const jid = clean.includes("@") ? clean : `${clean}@s.whatsapp.net`;
-          await bSock.sendMessage(jid, { text });
-          deliveredViaBaileys = true;
-          console.log(`📤 [sendAdminWhatsApp] Delivered admin alert via Baileys to [${jid}]`);
-        } catch (bErr) {
-          console.warn(`⚠️ [sendAdminWhatsApp] Baileys send failed (${bErr.message}), falling back to sendWhatsApp...`);
+      const metaRes = await sendWhatsApp(target, text, { metaOnly: true, trackAdminFallback: true });
+      if (!metaRes?.ok) {
+        const bSock = getActiveAdminBaileysSock();
+        if (bSock) {
+          try {
+            const clean = String(target).replace(/\D/g, "");
+            const jid = clean.includes("@") ? clean : `${clean}@s.whatsapp.net`;
+            await bSock.sendMessage(jid, { text });
+            console.log(`📤 [sendAdminWhatsApp] Meta failed, delivered admin alert via Baileys fallback to [${jid}]`);
+          } catch (bErr) {
+            console.warn(`⚠️ [sendAdminWhatsApp] Baileys fallback failed (${bErr.message})`);
+          }
         }
-      }
-      if (!deliveredViaBaileys) {
-        await sendWhatsApp(target, text);
       }
     }
   } catch (err) {
@@ -2680,33 +2690,9 @@ async function initBaileysChannelClient(options = {}) {
           const remoteJid = m.key?.remoteJid || "";
           if (remoteJid.endsWith("@g.us")) {
             await handleIncomingBaileysGroupMessage(m);
-          } else if (!m.key?.fromMe && remoteJid) {
-            const text = extractBaileysMessageText(m.message);
-            if (text) {
-              const cleanSender = remoteJid.replace(/@.+$/, "");
-              const incomingPayload = {
-                source: "baileys",
-                entry: [{
-                  changes: [{
-                    value: {
-                      contacts: [{ wa_id: cleanSender }],
-                      messages: [{
-                        id: m.key?.id,
-                        from: cleanSender,
-                        body: text,
-                        text: { body: text },
-                        timestamp: String(m.messageTimestamp || Math.floor(Date.now() / 1000)),
-                        type: "text",
-                        key: m.key,
-                        message: m.message
-                      }]
-                    }
-                  }]
-                }]
-              };
-              handleIncomingWhatsAppMessage(incomingPayload, "baileys").catch(e => console.error("Baileys private message handle error:", e));
-            }
           }
+          // Private 1-on-1 DMs on the Admin's paired personal Baileys socket are intentionally ignored
+          // so the Admin's personal WhatsApp never auto-replies as a customer bot!
         }
       } catch (e) {
         console.warn("messages.upsert log error:", e.message);
@@ -12432,6 +12418,24 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
       const statusObj = changeVal?.statuses?.[0] || payload?.statuses?.[0];
       if (statusObj && (statusObj.errors || statusObj.status === "failed")) {
         console.warn("⚠️ [WA STATUS ALERT]", JSON.stringify(statusObj));
+        // If an Admin Alert sent via Meta failed asynchronously (e.g. 131047 outside 24h window), deliver immediately via Baileys!
+        if (statusObj.id && pendingAdminMetaAlerts.has(statusObj.id)) {
+          const queued = pendingAdminMetaAlerts.get(statusObj.id);
+          pendingAdminMetaAlerts.delete(statusObj.id);
+          const bSock = getActiveAdminBaileysSock();
+          if (bSock && queued?.to && queued?.text) {
+            try {
+              const clean = String(queued.to).replace(/\D/g, "");
+              const jid = clean.includes("@") ? clean : `${clean}@s.whatsapp.net`;
+              await bSock.sendMessage(jid, { text: queued.text });
+              console.log(`📤 [WA 24H FALLBACK] Delivered failed Meta admin alert (${statusObj.id}) via Baileys to [${jid}]`);
+            } catch (fbErr) {
+              console.warn("WA 24h Baileys fallback error:", fbErr.message);
+            }
+          }
+        }
+      } else if (statusObj?.id && (statusObj.status === "delivered" || statusObj.status === "read")) {
+        pendingAdminMetaAlerts.delete(statusObj.id);
       }
       return;
     }
@@ -19211,29 +19215,23 @@ app.post("/api/send-admin-alert", async (req, res) => {
         return res.json({ ok: true, suppressed: true });
       }
 
-      // Priority 1: Deliver directly via active Baileys socket to bypass Meta 24-hour window
-      let sock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
-      if (!sock && typeof agentSockets !== "undefined" && agentSockets.size > 0) {
-        for (const [_, aEntry] of agentSockets.entries()) {
-          if (aEntry?.ready && aEntry?.sock) {
-            sock = aEntry.sock;
-            break;
+      // Priority 1: Deliver via Official Bot (Meta Cloud API) so Admin gets a real incoming WhatsApp notification from the Bot!
+      // Automatic Fallback: If Meta fails synchronously OR reports 24-hour window expiry via status webhook, Baileys delivers it!
+      delivery = await sendWhatsApp(to, text, { metaOnly: true, trackAdminFallback: true });
+      if (!delivery?.ok) {
+        const sock = getActiveAdminBaileysSock();
+        if (sock) {
+          try {
+            const clean = String(to).replace(/\D/g, "");
+            const jid = clean.includes("@") ? clean : (clean.startsWith("0") && clean.length === 10 ? "233" + clean.slice(1) + "@s.whatsapp.net" : `${clean}@s.whatsapp.net`);
+            const sent = await sock.sendMessage(jid, { text });
+            console.log(`📤 [/api/send-admin-alert] Meta failed, delivered alert via Baileys fallback to [${jid}]`);
+            return res.json({ ok: true, delivery: { ok: true, via: "baileys_fallback", jid, msgId: sent?.key?.id } });
+          } catch (bErr) {
+            console.warn(`⚠️ [/api/send-admin-alert] Baileys fallback error (${bErr.message})`);
           }
         }
       }
-      if (sock) {
-        try {
-          const clean = String(to).replace(/\D/g, "");
-          const jid = clean.includes("@") ? clean : (clean.startsWith("0") && clean.length === 10 ? "233" + clean.slice(1) + "@s.whatsapp.net" : `${clean}@s.whatsapp.net`);
-          const sent = await sock.sendMessage(jid, { text });
-          console.log(`📤 [/api/send-admin-alert] Delivered alert via Baileys to [${jid}]`);
-          return res.json({ ok: true, delivery: { ok: true, via: "baileys", jid, msgId: sent?.key?.id } });
-        } catch (bErr) {
-          console.warn(`⚠️ [/api/send-admin-alert] Baileys direct send error (${bErr.message}), falling back to Meta/sendWhatsApp...`);
-        }
-      }
-
-      delivery = await sendWhatsApp(to, text);
     } else {
       delivery = await sendAdminWhatsApp(text);
     }
@@ -19252,8 +19250,20 @@ app.post(["/api/send-customer-message", "/api/send-message"], async (req, res) =
     if (String(to).replace(/\D/g, "").endsWith("599599254")) {
       return res.json({ ok: true, suppressed: true });
     }
-    const delivery = await sendWhatsApp(to, text);
-    return res.json({ ok: true, delivery });
+    // Deduplicate customer order-placed confirmation if /api/paystack already sent it
+    if (/PAYMENT RECEIVED/i.test(text)) {
+      const refMatch = String(text).match(/Order Ref:\*?\s*\*?([A-Za-z0-9_-]+)/i);
+      if (refMatch?.[1]) {
+        const refKey = `cust_placed_${refMatch[1].trim().toUpperCase()}`;
+        if (deliveredAlertSentRefs.has(refKey)) {
+          return res.json({ ok: true, deduplicated: true });
+        }
+        deliveredAlertSentRefs.add(refKey);
+      }
+    }
+    // Strictly send ONLY from the Official Bot number (Meta Cloud API) — NEVER from Admin's personal Baileys number!
+    const delivery = await sendWhatsApp(to, text, { metaOnly: true });
+    return res.json({ ok: Boolean(delivery?.ok), delivery });
   } catch (err) {
     return res.status(500).json({ error: err?.message });
   }
@@ -19685,8 +19695,8 @@ Your data bundle order has been placed and is being dispatched! It will land on 
 💡 *Track order:* https://www.data1gh.com/track?ref=${encodeURIComponent(reference)}
 Reply *hi* to return to main menu.`;
 
-  await sendWhatsApp(custPhone, customerMsg);
-  console.log(`📲 [CUSTOMER NOTIFIED] Order placed confirmation sent to ${custPhone} (Ref: ${reference})`);
+  await sendWhatsApp(custPhone, customerMsg, { metaOnly: true });
+  console.log(`📲 [CUSTOMER NOTIFIED] Order placed confirmation sent via Bot to ${custPhone} (Ref: ${reference})`);
 }
 
 async function notifyOrderDelivered(order, options = {}) {
@@ -19964,7 +19974,8 @@ async function notifyOrderDelivered(order, options = {}) {
       try {
         await sendWhatsApp(
           customerWaPhone,
-          `🎉 *DATA ORDER DELIVERED!* ✅\n━━━━━━━━━━━━━━━━━━━━━\n🏪 *Shop:* ${shopName}\n🆔 *Order Ref:* ${ref}\n📶 *Package:* ${itemDesc}\n📱 *Delivered To:* ${cleanPhone}\n💰 *Amount:* GHS ${amount}\n⚡ *Status:* Delivered Successfully! ✅\n⏰ *Delivered At:* ${dateStr} ${timeStr}\n\n📶 Your data bundle has been successfully delivered by the network! Kindly check your balance (MTN: *124#) to confirm.\n\nThank you for choosing ${shopName}! 💙\nReply *hi* to buy again.`
+          `🎉 *DATA ORDER DELIVERED!* ✅\n━━━━━━━━━━━━━━━━━━━━━\n🏪 *Shop:* ${shopName}\n🆔 *Order Ref:* ${ref}\n📶 *Package:* ${itemDesc}\n📱 *Delivered To:* ${cleanPhone}\n💰 *Amount:* GHS ${amount}\n⚡ *Status:* Delivered Successfully! ✅\n⏰ *Delivered At:* ${dateStr} ${timeStr}\n\n📶 Your data bundle has been successfully delivered by the network! Kindly check your balance (MTN: *124#) to confirm.\n\nThank you for choosing ${shopName}! 💙\nReply *hi* to buy again.`,
+          { metaOnly: true }
         );
         console.log(`📲 [CUSTOMER NOTIFIED] Delivery confirmation sent to ${customerWaPhone} (Ref: ${ref})`);
       } catch (custErr) {
