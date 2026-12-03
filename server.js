@@ -525,6 +525,30 @@ let supabase = (SUPABASE_URL && SUPABASE_BOT_KEY)
     } else {
       console.log("✅ Supabase client active & verified:", count, "orders found live!");
     }
+
+    // Sync Meta Cloud API credentials from Render env to Supabase settings if empty so Vercel serverless never lacks credentials
+    try {
+      const envWaToken = sanitizeEnvVal(process.env.ACCESS_TOKEN || process.env.WHATSAPP_ACCESS_TOKEN || process.env.META_ACCESS_TOKEN || "");
+      const envWaPhoneId = sanitizeEnvVal(process.env.PHONE_ID || process.env.WHATSAPP_PHONE_NUMBER_ID || process.env.WHATSAPP_PHONE_ID || "");
+      if (envWaToken && envWaPhoneId) {
+        const { data: existingWaRows } = await supabase
+          .from("settings")
+          .select("key, value")
+          .in("key", ["whatsapp_access_token", "whatsapp_phone_id"]);
+        const curMap = Object.fromEntries((existingWaRows || []).map((r) => [r.key, String(r.value || "").trim()]));
+        const upserts = [];
+        if (!curMap.whatsapp_access_token) {
+          upserts.push({ key: "whatsapp_access_token", value: envWaToken, updated_at: new Date().toISOString() });
+        }
+        if (!curMap.whatsapp_phone_id) {
+          upserts.push({ key: "whatsapp_phone_id", value: envWaPhoneId, updated_at: new Date().toISOString() });
+        }
+        if (upserts.length > 0) {
+          await supabase.from("settings").upsert(upserts, { onConflict: "key" });
+          console.log("✅ Synced Meta WhatsApp credentials into Supabase settings for Vercel parity.");
+        }
+      }
+    } catch (_) {}
   } catch (err) {
     console.warn("⚠️ Exception during Supabase check:", err.message, "— switching to verified master client.");
     supabase = createClient(VERIFIED_SUPABASE_URL, VERIFIED_SERVICE_KEY);
@@ -1489,6 +1513,7 @@ SEND WHATSAPP
 const botSentMessageIds = new Set();
 const processedIncomingMessageIds = new Map();
 const pendingAdminMetaAlerts = new Map();
+const pendingBaileysAdminAlerts = [];
 
 function getActiveAdminBaileysSock() {
   if (baileysChannelSock && (baileysChannelReady || baileysChannelSock.user?.id)) {
@@ -1502,6 +1527,44 @@ function getActiveAdminBaileysSock() {
     }
   }
   return null;
+}
+
+async function deliverAdminAlertViaBaileys(targetPhone, text) {
+  if (!targetPhone || !text) return { ok: false, error: "Missing target or text" };
+  const clean = String(targetPhone).replace(/\D/g, "");
+  if (clean.endsWith("599599254") || clean.endsWith("500409291")) {
+    return { ok: true, suppressed: true };
+  }
+  const jid = String(targetPhone).includes("@")
+    ? String(targetPhone)
+    : (clean.startsWith("0") && clean.length === 10 ? `233${clean.slice(1)}@s.whatsapp.net` : `${clean}@s.whatsapp.net`);
+
+  let sock = getActiveAdminBaileysSock();
+  if (!sock) {
+    try {
+      initBaileysChannelClient().catch(() => {});
+      for (let i = 0; i < 16; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        sock = getActiveAdminBaileysSock();
+        if (sock) break;
+      }
+    } catch (_) {}
+  }
+
+  if (sock) {
+    try {
+      const sent = await sock.sendMessage(jid, { text });
+      console.log(`📤 [Baileys Admin Alert] Delivered to [${jid}]`);
+      return { ok: true, via: "baileys_fallback", jid, msgId: sent?.key?.id };
+    } catch (err) {
+      console.warn(`⚠️ [Baileys Admin Alert] Send failed (${err.message}), queueing for reconnect...`);
+    }
+  }
+
+  pendingBaileysAdminAlerts.push({ jid, text, queuedAt: Date.now() });
+  if (pendingBaileysAdminAlerts.length > 50) pendingBaileysAdminAlerts.shift();
+  initBaileysChannelClient().catch(() => {});
+  return { ok: true, queued: true, via: "baileys_queued", jid };
 }
 
 async function sendWhatsApp(to, text, options = {}) {
@@ -2089,17 +2152,7 @@ async function sendAdminWhatsApp(text) {
       }
       const metaRes = await sendWhatsApp(target, text, { metaOnly: true, trackAdminFallback: true });
       if (!metaRes?.ok) {
-        const bSock = getActiveAdminBaileysSock();
-        if (bSock) {
-          try {
-            const clean = String(target).replace(/\D/g, "");
-            const jid = clean.includes("@") ? clean : `${clean}@s.whatsapp.net`;
-            await bSock.sendMessage(jid, { text });
-            console.log(`📤 [sendAdminWhatsApp] Meta failed, delivered admin alert via Baileys fallback to [${jid}]`);
-          } catch (bErr) {
-            console.warn(`⚠️ [sendAdminWhatsApp] Baileys fallback failed (${bErr.message})`);
-          }
-        }
+        await deliverAdminAlertViaBaileys(target, text);
       }
     }
   } catch (err) {
@@ -2422,7 +2475,7 @@ function scheduleBackupBaileysAuthToSupabase() {
       if (!fsChannel.existsSync(BAILEYS_AUTH_DIR)) return;
       const files = fsChannel.readdirSync(BAILEYS_AUTH_DIR).filter(f => f.endsWith(".json"));
 
-      // Auto-prune old pre-keys to keep disk fast and bundle small
+      // Auto-prune old pre-keys & excess lid-mappings to keep disk fast and bundle small
       const preKeys = files.filter(f => f.startsWith("pre-key-"));
       if (preKeys.length > 50) {
         preKeys.sort((a, b) => {
@@ -2433,6 +2486,13 @@ function scheduleBackupBaileysAuthToSupabase() {
         const toDelete = preKeys.slice(0, preKeys.length - 50);
         for (const deadKey of toDelete) {
           try { fsChannel.unlinkSync(pathChannel.join(BAILEYS_AUTH_DIR, deadKey)); } catch (_) { }
+        }
+      }
+      const lidFiles = files.filter(f => f.startsWith("lid-mapping-"));
+      if (lidFiles.length > 250) {
+        const toDeleteLids = lidFiles.slice(0, lidFiles.length - 250);
+        for (const deadLid of toDeleteLids) {
+          try { fsChannel.unlinkSync(pathChannel.join(BAILEYS_AUTH_DIR, deadLid)); } catch (_) { }
         }
       }
 
@@ -2496,31 +2556,41 @@ let cachedWaWebVersion = null;
 let cachedWaWebVersionAt = 0;
 
 async function resolveLiveBaileysVersion(baileys) {
-  if (cachedWaWebVersion && Date.now() - cachedWaWebVersionAt < 6 * 60 * 60 * 1000) {
+  if (cachedWaWebVersion && Date.now() - cachedWaWebVersionAt < 2 * 60 * 60 * 1000) {
     return cachedWaWebVersion;
   }
-  const MIN_VALID_REVISION = 1056653580;
+  const MIN_VALID_REVISION = 1057098192;
+  let bestRev = MIN_VALID_REVISION;
   try {
     if (typeof baileys.fetchLatestWaWebVersion === "function") {
       const live = await baileys.fetchLatestWaWebVersion();
-      if (live?.isLatest && Array.isArray(live?.version) && live.version.length === 3 && live.version[2] >= MIN_VALID_REVISION) {
+      if (live?.isLatest && Array.isArray(live?.version) && live.version.length === 3 && live.version[2] >= bestRev) {
         cachedWaWebVersion = live.version;
         cachedWaWebVersionAt = Date.now();
         return cachedWaWebVersion;
       }
+      if (Array.isArray(live?.version) && Number(live.version[2]) > bestRev) {
+        bestRev = Number(live.version[2]);
+      }
+    }
+  } catch (_) { }
+  try {
+    const ghRes = await axios.get("https://raw.githubusercontent.com/wppconnect-team/wa-version/main/versions.json", { timeout: 4000 });
+    const rawVer = String(ghRes?.data?.currentVersion || ghRes?.data?.versions?.slice(-1)?.[0]?.version || ghRes?.data?.versions?.slice(-1)?.[0] || "");
+    const revMatch = rawVer.match(/2\.3000\.(\d+)/);
+    if (revMatch?.[1] && Number(revMatch[1]) > bestRev) {
+      bestRev = Number(revMatch[1]);
     }
   } catch (_) { }
   try {
     if (typeof baileys.fetchLatestBaileysVersion === "function") {
       const fallback = await baileys.fetchLatestBaileysVersion();
-      if (Array.isArray(fallback?.version) && fallback.version[2] >= MIN_VALID_REVISION) {
-        cachedWaWebVersion = fallback.version;
-        cachedWaWebVersionAt = Date.now();
-        return cachedWaWebVersion;
+      if (Array.isArray(fallback?.version) && Number(fallback.version[2]) > bestRev) {
+        bestRev = Number(fallback.version[2]);
       }
     }
   } catch (_) { }
-  cachedWaWebVersion = [2, 3000, MIN_VALID_REVISION];
+  cachedWaWebVersion = [2, 3000, bestRev];
   cachedWaWebVersionAt = Date.now();
   return cachedWaWebVersion;
 }
@@ -2567,17 +2637,17 @@ async function initBaileysChannelClient(options = {}) {
 
   try {
     baileysChannelConnecting = true;
+    if (baileysChannelSock) {
+      try {
+        baileysChannelSock.ev.removeAllListeners("connection.update");
+        baileysChannelSock.ev.removeAllListeners("creds.update");
+        baileysChannelSock.ev.removeAllListeners("messages.upsert");
+        if (baileysChannelSock.ws) baileysChannelSock.ws.close();
+      } catch (_) { }
+      baileysChannelSock = null;
+    }
+    baileysChannelReady = false;
     if (forceReset) {
-      if (baileysChannelSock) {
-        try {
-          baileysChannelSock.ev.removeAllListeners("connection.update");
-          baileysChannelSock.ev.removeAllListeners("creds.update");
-          baileysChannelSock.ev.removeAllListeners("messages.upsert");
-          if (baileysChannelSock.ws) baileysChannelSock.ws.close();
-        } catch (_) { }
-        baileysChannelSock = null;
-      }
-      baileysChannelReady = false;
       if (fsChannel.existsSync(BAILEYS_AUTH_DIR)) {
         try { fsChannel.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (_) { }
       }
@@ -2612,11 +2682,7 @@ async function initBaileysChannelClient(options = {}) {
       printQRInTerminal: false,
       logger: pino({ level: "silent" }),
       browser: Browsers?.macOS ? Browsers.macOS("Chrome") : ["Mac OS", "Chrome", "14.4.1"],
-      syncFullHistory: true,
-      shouldSyncHistoryMessage: (msg) => {
-        const jid = msg?.key?.remoteJid || "";
-        return jid.endsWith("@g.us");
-      },
+      syncFullHistory: false,
       markOnlineOnConnect: true,
       enableRecentMessageCache: true,
       cachedGroupMetadata: getCachedGroupMetadata,
@@ -2705,6 +2771,15 @@ async function initBaileysChannelClient(options = {}) {
         baileysChannelReady = true;
         baileysChannelConnecting = false;
         scheduleBackupBaileysAuthToSupabase();
+
+        if (pendingBaileysAdminAlerts.length > 0) {
+          const toFlush = pendingBaileysAdminAlerts.splice(0, pendingBaileysAdminAlerts.length);
+          for (const item of toFlush) {
+            if (Date.now() - item.queuedAt < 30 * 60 * 1000) {
+              sock.sendMessage(item.jid, { text: item.text }).catch((e) => console.warn("Flush queued admin alert err:", e.message));
+            }
+          }
+        }
 
         // 🛡️ Ensure bot never remains in unrelated groups
         try {
@@ -12454,16 +12529,10 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
         if (statusObj.id && pendingAdminMetaAlerts.has(statusObj.id)) {
           const queued = pendingAdminMetaAlerts.get(statusObj.id);
           pendingAdminMetaAlerts.delete(statusObj.id);
-          const bSock = getActiveAdminBaileysSock();
-          if (bSock && queued?.to && queued?.text) {
-            try {
-              const clean = String(queued.to).replace(/\D/g, "");
-              const jid = clean.includes("@") ? clean : `${clean}@s.whatsapp.net`;
-              await bSock.sendMessage(jid, { text: queued.text });
-              console.log(`📤 [WA 24H FALLBACK] Delivered failed Meta admin alert (${statusObj.id}) via Baileys to [${jid}]`);
-            } catch (fbErr) {
+          if (queued?.to && queued?.text) {
+            deliverAdminAlertViaBaileys(queued.to, queued.text).catch((fbErr) => {
               console.warn("WA 24h Baileys fallback error:", fbErr.message);
-            }
+            });
           }
         }
       } else if (statusObj?.id && (statusObj.status === "delivered" || statusObj.status === "read")) {
@@ -19255,17 +19324,9 @@ app.post("/api/send-admin-alert", async (req, res) => {
       // Automatic Fallback: If Meta fails synchronously OR reports 24-hour window expiry via status webhook, Baileys delivers it!
       delivery = await sendWhatsApp(to, text, { metaOnly: true, trackAdminFallback: true });
       if (!delivery?.ok) {
-        const sock = getActiveAdminBaileysSock();
-        if (sock) {
-          try {
-            const clean = String(to).replace(/\D/g, "");
-            const jid = clean.includes("@") ? clean : (clean.startsWith("0") && clean.length === 10 ? "233" + clean.slice(1) + "@s.whatsapp.net" : `${clean}@s.whatsapp.net`);
-            const sent = await sock.sendMessage(jid, { text });
-            console.log(`📤 [/api/send-admin-alert] Meta failed, delivered alert via Baileys fallback to [${jid}]`);
-            return res.json({ ok: true, delivery: { ok: true, via: "baileys_fallback", jid, msgId: sent?.key?.id } });
-          } catch (bErr) {
-            console.warn(`⚠️ [/api/send-admin-alert] Baileys fallback error (${bErr.message})`);
-          }
+        const bOut = await deliverAdminAlertViaBaileys(to, text);
+        if (bOut?.ok) {
+          return res.json({ ok: true, delivery: bOut });
         }
       }
     } else {
@@ -20177,6 +20238,58 @@ async function runPendingPaymentWatcher() {
         } catch (_) { }
       }
     }
+
+    // Missed-Alert Catch-Up: Any paid order in the last 30 minutes (at least 25s old) missing [wa_alert_sent] gets alerted now!
+    try {
+      const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+      const twentyFiveSecsAgo = new Date(Date.now() - 25 * 1000).toISOString();
+      const { data: unnotifiedPaid } = await supabase
+        .from("orders")
+        .select("id, reference, network, capacity, amount, recipient_phone, delivery_status, error_message, notes, agent_id, created_at")
+        .eq("payment_status", "paid")
+        .gte("created_at", thirtyMinsAgo)
+        .lte("created_at", twentyFiveSecsAgo)
+        .order("created_at", { ascending: false })
+        .limit(8);
+
+      for (const uOrd of unnotifiedPaid || []) {
+        const curNotes = String(uOrd.notes || "");
+        if (curNotes.includes("[wa_alert_sent]")) continue;
+        const nextNotes = `${curNotes} [wa_alert_sent]`.trim();
+        await supabase.from("orders").update({ notes: nextNotes }).eq("id", uOrd.id);
+
+        const storeTag = curNotes.match(/\[store:([^\]]+)\]/i)?.[1]?.trim();
+        const shopLabel = storeTag ? `${storeTag} (Agent Store)` : "DataOne GH";
+        const phoneClean = String(uOrd.recipient_phone || "").startsWith("233")
+          ? `0${String(uOrd.recipient_phone).slice(3)}`
+          : (uOrd.recipient_phone || "N/A");
+        const dsLabel = uOrd.delivery_status === "delivered"
+          ? "✅ *Delivery Status:* Delivered to Phone"
+          : uOrd.delivery_status === "failed"
+          ? `❌ *Delivery Status:* Delivery Failed${uOrd.error_message ? `: ${String(uOrd.error_message).slice(0, 40)}` : ""}`
+          : "⏳ *Delivery Status:* Processing in FastLane";
+        const dt = new Date(uOrd.created_at || Date.now());
+        const dStr = dt.toLocaleDateString("en-GB", { timeZone: "Africa/Accra" });
+        const tStr = dt.toLocaleTimeString("en-GB", { timeZone: "Africa/Accra", hour: "2-digit", minute: "2-digit" });
+
+        const catchupAlert =
+`🛍️ *NEW ORDER PAYMENT RECEIVED!* 🎉
+━━━━━━━━━━━━━━━━━━━━━
+🏪 *Shop:* ${shopLabel}
+🆔 *Ref:* ${uOrd.reference}
+📶 *Item:* ${uOrd.capacity || ""}GB ${uOrd.network || ""} Data
+📱 *Customer Phone:* ${phoneClean}
+💰 *Amount:* GHS ${Number(uOrd.amount || 0).toFixed(2)}
+💳 *Channel:* MoMo / Paystack
+${dsLabel}
+⏰ *Time:* ${dStr} ${tStr}`;
+
+        await sendAdminWhatsApp(catchupAlert);
+        console.log(`📲 [MISSED ALERT CATCH-UP] Delivered Admin WhatsApp alert for ${uOrd.reference}`);
+      }
+    } catch (catchupErr) {
+      console.warn("Missed-alert catchup note:", catchupErr.message);
+    }
   } catch (err) {
     console.warn("Payment watcher error:", err.message);
   } finally {
@@ -20187,6 +20300,12 @@ async function runPendingPaymentWatcher() {
 // Check every 60 seconds (minimal egress) for orders that were paid on Paystack so they dispatch & alert automatically
 setInterval(runPendingPaymentWatcher, 60000);
 setTimeout(runPendingPaymentWatcher, 12000);
+
+// Self-keepalive every 10 minutes so Render never cold-sleeps during quiet hours
+setInterval(() => {
+  const selfUrl = (process.env.RENDER_EXTERNAL_URL || process.env.WHATSAPP_BOT_SERVER_URL || "https://nestybot-exr2.onrender.com").replace(/\/+$/, "") + "/health";
+  axios.get(selfUrl, { timeout: 8000 }).catch(() => {});
+}, 10 * 60 * 1000);
 
 /* =========================================================
 24/7 DATAMART AGENT SUPPORT URGENT TICKET WATCHER
