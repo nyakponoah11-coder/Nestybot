@@ -2812,7 +2812,7 @@ async function initBaileysChannelClient(options = {}) {
         baileysChannelReady = false;
         baileysChannelConnecting = false;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const loggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401;
+        const loggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401 || statusCode === 403;
         if (loggedOut) {
           if (fsChannel.existsSync(BAILEYS_AUTH_DIR)) {
             try { fsChannel.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (_) { }
