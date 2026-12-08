@@ -2547,7 +2547,9 @@ function scheduleBackupBaileysAuthToSupabase() {
   }, 1500);
 }
 
+let resolvedChannelJidCache = "120363428414676089@newsletter";
 async function resolveNewsletterJidViaBaileys(sock, channelUrl = DEFAULT_WHATSAPP_CHANNEL_URL) {
+  if (resolvedChannelJidCache) return resolvedChannelJidCache;
   if (!sock || typeof sock.newsletterMetadata !== "function") return "";
   const inviteMatch = String(channelUrl || DEFAULT_WHATSAPP_CHANNEL_URL).match(/channel\/([A-Za-z0-9_-]+)/i);
   const inviteCode = inviteMatch ? inviteMatch[1] : "0029Vb7vwLN5kg70GeNMsB2w";
@@ -2555,13 +2557,14 @@ async function resolveNewsletterJidViaBaileys(sock, channelUrl = DEFAULT_WHATSAP
     const meta = await sock.newsletterMetadata("invite", inviteCode);
     if (meta?.id) {
       const jid = meta.id.includes("@") ? meta.id : `${meta.id}@newsletter`;
+      resolvedChannelJidCache = jid;
       await supabase.from("settings").upsert([{ key: "whatsapp_channel_jid", value: jid }], { onConflict: "key" });
       return jid;
     }
   } catch (err) {
     console.warn("resolveNewsletterJidViaBaileys note:", err.message);
   }
-  return "";
+  return resolvedChannelJidCache || "";
 }
 
 const groupMetadataCache = new Map();
@@ -2660,8 +2663,42 @@ async function waitForBaileysPairingReady(sock, timeoutMs = 8000) {
   });
 }
 
+const BOT_INSTANCE_ID = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+let baileysReconnectTimer = null;
+let consecutive440Count = 0;
+
+function clearBaileysReconnectTimer() {
+  if (baileysReconnectTimer) {
+    clearTimeout(baileysReconnectTimer);
+    baileysReconnectTimer = null;
+  }
+}
+
+async function claimBaileysLeaderLease() {
+  try {
+    await supabase.from("settings").upsert(
+      [{ key: "baileys_active_instance", value: BOT_INSTANCE_ID, updated_at: new Date().toISOString() }],
+      { onConflict: "key" }
+    );
+  } catch (_) {}
+}
+
+async function isStillBaileysLeader() {
+  try {
+    const { data } = await supabase.from("settings").select("value").eq("key", "baileys_active_instance").maybeSingle();
+    if (data?.value && data.value !== BOT_INSTANCE_ID) return false;
+  } catch (_) {}
+  return true;
+}
+
 async function initBaileysChannelClient(options = {}) {
   const { forceReset = false, requestPairForPhone = "" } = options;
+  // Never auto-connect Baileys from non-primary Render services if RENDER_EXTERNAL_URL points elsewhere
+  const extUrl = String(process.env.RENDER_EXTERNAL_URL || "").trim().toLowerCase();
+  if (extUrl && !extUrl.includes("nestybot-exr2.onrender.com") && !requestPairForPhone) {
+    return { ok: false, standby: true };
+  }
+
   if (baileysChannelReady && baileysChannelSock && !forceReset && !requestPairForPhone) {
     return { ok: true, ready: true, sock: baileysChannelSock };
   }
@@ -2670,18 +2707,21 @@ async function initBaileysChannelClient(options = {}) {
   }
 
   try {
+    clearBaileysReconnectTimer();
     baileysChannelConnecting = true;
+    await claimBaileysLeaderLease();
+
     if (baileysChannelSock) {
-      try {
-        baileysChannelSock.ev.removeAllListeners("connection.update");
-        baileysChannelSock.ev.removeAllListeners("creds.update");
-        baileysChannelSock.ev.removeAllListeners("messages.upsert");
-        if (baileysChannelSock.ws) baileysChannelSock.ws.close();
-      } catch (_) { }
+      const staleSock = baileysChannelSock;
       baileysChannelSock = null;
+      try {
+        if (typeof staleSock.end === "function") staleSock.end(undefined);
+        else if (staleSock.ws) staleSock.ws.close();
+      } catch (_) { }
     }
     baileysChannelReady = false;
     if (forceReset) {
+      consecutive440Count = 0;
       if (fsChannel.existsSync(BAILEYS_AUTH_DIR)) {
         try { fsChannel.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (_) { }
       }
@@ -2749,6 +2789,7 @@ async function initBaileysChannelClient(options = {}) {
     } catch (_) { }
 
     sock.ev.on("creds.update", async () => {
+      if (sock !== baileysChannelSock) return;
       await saveCreds();
       scheduleBackupBaileysAuthToSupabase();
     });
@@ -2783,6 +2824,7 @@ async function initBaileysChannelClient(options = {}) {
     });
 
     sock.ev.on("messages.upsert", async (upsert) => {
+      if (sock !== baileysChannelSock) return;
       try {
         if (upsert?.type && upsert.type !== "notify") return;
         const { messages } = upsert || {};
@@ -2878,8 +2920,13 @@ async function initBaileysChannelClient(options = {}) {
     });
 
     sock.ev.on("connection.update", async (update) => {
+      // CRITICAL: Ignore late events from retired/replaced sockets so they never kill the active socket!
+      if (sock !== baileysChannelSock) return;
+
       const { connection, lastDisconnect } = update;
       if (connection === "open") {
+        clearBaileysReconnectTimer();
+        consecutive440Count = 0;
         baileysChannelReady = true;
         baileysChannelConnecting = false;
         scheduleBackupBaileysAuthToSupabase();
@@ -2923,25 +2970,50 @@ async function initBaileysChannelClient(options = {}) {
           }
         }
       } else if (connection === "close") {
+        if (sock !== baileysChannelSock) return;
         baileysChannelReady = false;
         baileysChannelConnecting = false;
+        clearBaileysReconnectTimer();
+
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason?.loggedOut || statusCode === 401 || statusCode === 403;
         if (loggedOut) {
+          baileysChannelSock = null;
           if (fsChannel.existsSync(BAILEYS_AUTH_DIR)) {
             try { fsChannel.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (_) { }
           }
           await supabase.from("settings").delete().eq("key", "baileys_channel_auth_bundle");
         } else if (statusCode === 515 || statusCode === DisconnectReason?.restartRequired) {
           console.log(`🔄 [Baileys Channel] 515 Restart Required (Pairing handshake), reconnecting immediately...`);
-          setTimeout(() => {
+          baileysReconnectTimer = setTimeout(() => {
+            baileysReconnectTimer = null;
             initBaileysChannelClient().catch(() => { });
-          }, 500);
+          }, 600);
+        } else if (statusCode === 440 || statusCode === DisconnectReason?.connectionReplaced) {
+          consecutive440Count++;
+          const leader = await isStillBaileysLeader();
+          if (!leader) {
+            console.log(`⏹️ [Baileys Channel] 440 Connection taken over by newer deploy instance — standing down cleanly.`);
+            baileysChannelSock = null;
+            return;
+          }
+          if (consecutive440Count > 3) {
+            console.warn(`⏸️ [Baileys Channel] 440 Conflict persisted (${consecutive440Count}x) — pausing auto-reconnect to prevent loop until next alert/message.`);
+            baileysChannelSock = null;
+            return;
+          }
+          const delayMs = 6000 * consecutive440Count + Math.floor(Math.random() * 2500);
+          console.log(`🔄 [Baileys Channel] Disconnected (440 conflict #${consecutive440Count}), backing off ${Math.round(delayMs / 1000)}s...`);
+          baileysReconnectTimer = setTimeout(() => {
+            baileysReconnectTimer = null;
+            initBaileysChannelClient().catch(() => { });
+          }, delayMs);
         } else if (state.creds?.registered) {
           console.log(`🔄 [Baileys Channel] Disconnected (${statusCode || "network"}), reconnecting session...`);
-          setTimeout(() => {
+          baileysReconnectTimer = setTimeout(() => {
+            baileysReconnectTimer = null;
             initBaileysChannelClient().catch(() => { });
-          }, 1500);
+          }, 3000);
         } else {
           console.log(`⏸️ [Baileys Channel] Closed (${statusCode || "unregistered"}), awaiting user pairing.`);
         }
@@ -2977,6 +3049,20 @@ async function initBaileysChannelClient(options = {}) {
     return { ok: false, error: err.message };
   }
 }
+
+// Gracefully close Baileys socket when Render retires an old container during rolling deploys
+const gracefulBaileysShutdown = () => {
+  clearBaileysReconnectTimer();
+  const s = baileysChannelSock;
+  baileysChannelSock = null;
+  baileysChannelReady = false;
+  try {
+    if (s && typeof s.end === "function") s.end(undefined);
+    else if (s?.ws) s.ws.close();
+  } catch (_) {}
+};
+process.on("SIGTERM", gracefulBaileysShutdown);
+process.on("SIGINT", gracefulBaileysShutdown);
 
 // Auto-restore WhatsApp Channel session on server boot if already linked
 setTimeout(() => {
