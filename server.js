@@ -1653,6 +1653,54 @@ async function sendWhatsApp(to, text, options = {}) {
       return { ok: true, suppressed: true, reason: "second_number_disabled" };
     }
 
+    // 👑 0. ADMIN & CO-PILOT BAILEYS-FIRST ROUTING (100% Free — Zero Meta 131042 Billing Block!)
+    // Any reply or alert addressed to an Admin/Owner phone (or explicit Baileys JID) bypasses Meta completely!
+    if (!metaOnly && !formattedTo.includes("@g.us") && !formattedTo.includes("@newsletter")) {
+      if (!global.__cachedBaileysAdminTails || Date.now() - (global.__cachedBaileysAdminAt || 0) > 60000) {
+        const tails = new Set(["547680599", "547100951"]);
+        try {
+          const { data: sRows } = await supabase
+            .from("settings")
+            .select("value")
+            .in("key", ["admin_whatsapp_number", "admin_alert_phone", "admin_payment_alert_phone"]);
+          for (const r of sRows || []) {
+            const d = String(r?.value || "").replace(/\D/g, "");
+            if (d.length >= 9 && !d.endsWith("599599254") && !d.endsWith("500409291")) {
+              tails.add(d.slice(-9));
+            }
+          }
+        } catch (_) {}
+        global.__cachedBaileysAdminTails = tails;
+        global.__cachedBaileysAdminAt = Date.now();
+      }
+      const isExplicitBaileysDm = formattedTo.endsWith("@s.whatsapp.net") || formattedTo.endsWith("@lid");
+      const isOwnerOrAdminRecipient =
+        isExplicitBaileysDm ||
+        (normRecipientDigits.length >= 9 && global.__cachedBaileysAdminTails.has(normRecipientDigits.slice(-9)));
+
+      if (isOwnerOrAdminRecipient) {
+        const MAX_BLY_CHUNK = 4000;
+        if (safeText.length <= MAX_BLY_CHUNK) {
+          const bRes = await deliverAdminAlertViaBaileys(formattedTo, safeText);
+          if (bRes?.ok) return bRes;
+        } else {
+          let rem = safeText;
+          let allOk = true;
+          while (rem.length > 0) {
+            let cut = rem.length <= MAX_BLY_CHUNK ? rem.length : rem.lastIndexOf("\n", MAX_BLY_CHUNK);
+            if (cut <= 0 || cut < 1500) cut = Math.min(rem.length, MAX_BLY_CHUNK);
+            const part = rem.slice(0, cut).trim();
+            rem = rem.slice(cut).trim();
+            if (part) {
+              const bRes = await deliverAdminAlertViaBaileys(formattedTo, part);
+              if (!bRes?.ok) { allOk = false; break; }
+            }
+          }
+          if (allOk) return { ok: true, via: "baileys_chunked" };
+        }
+      }
+    }
+
     // 🌐 1. If recipient is a WhatsApp Group (@g.us), route via Baileys (Meta API does not support groups)
     if (formattedTo.includes("@g.us")) {
       try {
