@@ -9,6 +9,13 @@ const { ImapFlow } = require("imapflow");
 const { simpleParser } = require("mailparser");
 
 const app = express();
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-admin-key");
+  if (req.method === "OPTIONS") return res.status(200).end();
+  next();
+});
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
@@ -1514,6 +1521,25 @@ const botSentMessageIds = new Set();
 const processedIncomingMessageIds = new Map();
 const pendingAdminMetaAlerts = new Map();
 const pendingBaileysAdminAlerts = [];
+const baileysBotSentMsgIds = new Set();
+
+function recordBaileysBotSentId(id) {
+  if (!id) return;
+  baileysBotSentMsgIds.add(id);
+  if (baileysBotSentMsgIds.size > 2000) {
+    const first = baileysBotSentMsgIds.values().next().value;
+    if (first) baileysBotSentMsgIds.delete(first);
+  }
+}
+
+function sameBaileysUser(jidA, jidB) {
+  if (!jidA || !jidB) return false;
+  const userA = String(jidA).split("@")[0].split(":")[0].trim();
+  const userB = String(jidB).split("@")[0].split(":")[0].trim();
+  const domA = String(jidA).split("@")[1] || "";
+  const domB = String(jidB).split("@")[1] || "";
+  return Boolean(userA && userA === userB && (!domA || !domB || domA === domB));
+}
 
 function getActiveAdminBaileysSock() {
   if (baileysChannelSock && (baileysChannelReady || baileysChannelSock.user?.id)) {
@@ -1542,11 +1568,14 @@ async function deliverAdminAlertViaBaileys(targetPhone, text) {
   let sock = getActiveAdminBaileysSock();
   if (!sock) {
     try {
-      initBaileysChannelClient().catch(() => {});
+      const initRes = await initBaileysChannelClient();
+      if (initRes?.needsPairing) {
+        return { ok: false, needsPairing: true, error: "Baileys is not paired yet" };
+      }
       for (let i = 0; i < 16; i++) {
-        await new Promise((r) => setTimeout(r, 500));
         sock = getActiveAdminBaileysSock();
         if (sock) break;
+        await new Promise((r) => setTimeout(r, 500));
       }
     } catch (_) {}
   }
@@ -1554,11 +1583,16 @@ async function deliverAdminAlertViaBaileys(targetPhone, text) {
   if (sock) {
     try {
       const sent = await sock.sendMessage(jid, { text });
-      console.log(`📤 [Baileys Admin Alert] Delivered to [${jid}]`);
-      return { ok: true, via: "baileys_fallback", jid, msgId: sent?.key?.id };
+      recordBaileysBotSentId(sent?.key?.id);
+      console.log(`📤 [Baileys Admin Alert] Delivered 100% free via Baileys to [${jid}]`);
+      return { ok: true, via: "baileys", jid, msgId: sent?.key?.id };
     } catch (err) {
       console.warn(`⚠️ [Baileys Admin Alert] Send failed (${err.message}), queueing for reconnect...`);
     }
+  }
+
+  if (!fsChannel.existsSync(pathChannel.join(BAILEYS_AUTH_DIR, "creds.json"))) {
+    return { ok: false, needsPairing: true, error: "Baileys is not paired yet" };
   }
 
   pendingBaileysAdminAlerts.push({ jid, text, queuedAt: Date.now() });
@@ -2143,16 +2177,16 @@ async function sendAdminWhatsApp(text) {
     }
 
     // Deliver strictly ONE alert per unique WhatsApp number:
-    // Priority 1: Official Bot (Meta Cloud API) so Admin receives a real incoming push notification from the Bot!
-    // Automatic Fallback: If Meta fails synchronously OR reports 24-hr window expiry asynchronously via webhook, Baileys delivers it!
+    // Priority 1: 100% Free Baileys Direct Delivery (Zero Meta billing, Zero 24-hour window limits!)
+    // Fallback: Official Meta Cloud API only if Baileys is not paired yet.
     for (const target of adminTargets) {
       if (isBlockedNotificationTarget(target)) {
         console.log(`🚫 [DATA 1 NOTIFICATION BLOCKED] Suppressed admin WhatsApp alert to ${target}`);
         continue;
       }
-      const metaRes = await sendWhatsApp(target, text, { metaOnly: true, trackAdminFallback: true });
-      if (!metaRes?.ok) {
-        await deliverAdminAlertViaBaileys(target, text);
+      const bOut = await deliverAdminAlertViaBaileys(target, text);
+      if (!bOut?.ok) {
+        await sendWhatsApp(target, text, { metaOnly: true });
       }
     }
   } catch (err) {
@@ -2750,15 +2784,93 @@ async function initBaileysChannelClient(options = {}) {
 
     sock.ev.on("messages.upsert", async (upsert) => {
       try {
+        if (upsert?.type && upsert.type !== "notify") return;
         const { messages } = upsert || {};
         if (!Array.isArray(messages)) return;
         for (const m of messages) {
+          if (!m || !m.message) continue;
+          const msgId = m.key?.id || "";
+          if (msgId && baileysBotSentMsgIds.has(msgId)) continue;
+
           const remoteJid = m.key?.remoteJid || "";
+          if (!remoteJid || remoteJid === "status@broadcast" || remoteJid.endsWith("@newsletter")) continue;
+
           if (remoteJid.endsWith("@g.us")) {
             await handleIncomingBaileysGroupMessage(m);
+            continue;
           }
-          // Private 1-on-1 DMs on the Admin's paired personal Baileys socket are intentionally ignored
-          // so the Admin's personal WhatsApp never auto-replies as a customer bot!
+
+          // 1-on-1 Baileys Chat: STRICTLY ADMIN / OWNER CO-PILOT ONLY!
+          // Never auto-reply to customers, friends, or strangers on the paired WhatsApp number.
+          const msgText = extractBaileysMessageText(m.message);
+          if (!msgText) continue;
+
+          // Never echo bot-formatted outputs
+          if (/^(?:🛍️\s*\*|✅\s*\*(?:ACTION|BULK|DEFAULT|DATAMART|AGENT|PAYMENT|WHATSAPP)|📦\s*\*|🚨\s*\*|⚠️\s*\*|📊\s*\*|⏳\s*\*|🎉\s*\*|💰\s*\*|🏪\s*\*|🔔\s*\*|🤖\s*\*|🎙️\s*_)/i.test(msgText.trim())) {
+            continue;
+          }
+
+          // Resolve actual phone number even when WhatsApp uses v7 @lid addressing
+          let candidatePn = m.key?.remoteJidAlt || m.key?.senderPn || "";
+          if (!candidatePn && remoteJid.endsWith("@lid")) {
+            try {
+              const mapped = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid);
+              if (mapped) candidatePn = mapped;
+            } catch (_) {}
+          }
+          const rawCheck = candidatePn || (!remoteJid.endsWith("@lid") ? remoteJid : "");
+          const senderDigits = String(rawCheck || "").split("@")[0].split(":")[0].replace(/\D/g, "");
+
+          // Load live admin phones from Supabase settings (cached briefly)
+          if (!global.__cachedBaileysAdminTails || Date.now() - (global.__cachedBaileysAdminAt || 0) > 60000) {
+            const tails = new Set(["547680599", "547100951"]);
+            try {
+              const { data: sRows } = await supabase
+                .from("settings")
+                .select("value")
+                .in("key", ["admin_whatsapp_number", "admin_alert_phone", "admin_payment_alert_phone"]);
+              for (const r of sRows || []) {
+                const d = String(r?.value || "").replace(/\D/g, "");
+                if (d.length >= 9 && !d.endsWith("599599254") && !d.endsWith("500409291")) {
+                  tails.add(d.slice(-9));
+                }
+              }
+            } catch (_) {}
+            global.__cachedBaileysAdminTails = tails;
+            global.__cachedBaileysAdminAt = Date.now();
+          }
+          const adminTails = global.__cachedBaileysAdminTails;
+
+          const isSelfNoteChat = Boolean(
+            m.key?.fromMe &&
+            (sameBaileysUser(remoteJid, sock.user?.id) || sameBaileysUser(remoteJid, sock.user?.lid))
+          );
+
+          // Drop outgoing messages sent by the owner to ANY other contact
+          if (m.key?.fromMe && !isSelfNoteChat) continue;
+
+          const isVerifiedAdminSender =
+            isSelfNoteChat ||
+            (senderDigits.length >= 9 && adminTails.has(senderDigits.slice(-9)));
+
+          if (!isVerifiedAdminSender) {
+            // Silently ignore all non-admin DMs so personal/customer chats are never touched
+            continue;
+          }
+
+          const myDigits = String(sock.user?.id || "").split("@")[0].split(":")[0].replace(/\D/g, "");
+          const ownerFromDigits = (senderDigits.length >= 9 ? `233${senderDigits.slice(-9)}` : (myDigits || "233547680599"));
+
+          await handleIncomingWhatsAppMessage({
+            messages: [{
+              id: msgId || `bly_${Date.now()}`,
+              from: ownerFromDigits,
+              replyJid: remoteJid,
+              allowSelfNote: isSelfNoteChat,
+              type: "text",
+              text: { body: msgText }
+            }]
+          }, "baileys");
         }
       } catch (e) {
         console.warn("messages.upsert log error:", e.message);
@@ -2776,7 +2888,9 @@ async function initBaileysChannelClient(options = {}) {
           const toFlush = pendingBaileysAdminAlerts.splice(0, pendingBaileysAdminAlerts.length);
           for (const item of toFlush) {
             if (Date.now() - item.queuedAt < 30 * 60 * 1000) {
-              sock.sendMessage(item.jid, { text: item.text }).catch((e) => console.warn("Flush queued admin alert err:", e.message));
+              sock.sendMessage(item.jid, { text: item.text })
+                .then((s) => recordBaileysBotSentId(s?.key?.id))
+                .catch((e) => console.warn("Flush queued admin alert err:", e.message));
             }
           }
         }
@@ -12499,16 +12613,18 @@ const recentSenderActivity = new Map();
 async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
   try {
     let sendWhatsApp = sendDirectWhatsApp;
+    const explicitReplyJid = payload?.messages?.[0]?.replyJid || "";
     if (source === "baileys") {
       sendWhatsApp = async (to, text) => {
         try {
-          const rawTo = String(to).trim();
+          const rawTo = String(explicitReplyJid || to).trim();
           let cleanDigits = rawTo.replace(/\D/g, "");
           if (cleanDigits.startsWith("0") && cleanDigits.length === 10) cleanDigits = "233" + cleanDigits.slice(1);
           const targetJid = rawTo.includes("@") ? rawTo : `${cleanDigits}@s.whatsapp.net`;
-          let bSock = baileysChannelReady && baileysChannelSock ? baileysChannelSock : null;
+          let bSock = getActiveAdminBaileysSock();
           if (bSock) {
-            await bSock.sendMessage(targetJid, { text: String(text || "").trim() });
+            const sent = await bSock.sendMessage(targetJid, { text: String(text || "").trim() });
+            recordBaileysBotSentId(sent?.key?.id);
             return { ok: true, via: "baileys_chat", jid: targetJid };
           }
         } catch (bErr) {
@@ -12620,8 +12736,8 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
       ""
     ).trim();
 
-    // 🛡️ CRITICAL ECHO & SELF-LOOP FILTER: Drop bot's own messages and Meta API echoes
-    if (msg.key?.fromMe) return;
+    // 🛡️ CRITICAL ECHO & SELF-LOOP FILTER: Drop bot's own messages and Meta API echoes (unless verified Note-to-Self command)
+    if (msg.key?.fromMe && !msg.allowSelfNote) return;
     const normSenderDigits = from.replace(/\D/g, "");
     if (normSenderDigits === "51450185031736") return; // Meta WhatsApp Phone Number ID echo
 
@@ -19320,14 +19436,10 @@ app.post("/api/send-admin-alert", async (req, res) => {
         return res.json({ ok: true, suppressed: true });
       }
 
-      // Priority 1: Deliver via Official Bot (Meta Cloud API) so Admin gets a real incoming WhatsApp notification from the Bot!
-      // Automatic Fallback: If Meta fails synchronously OR reports 24-hour window expiry via status webhook, Baileys delivers it!
-      delivery = await sendWhatsApp(to, text, { metaOnly: true, trackAdminFallback: true });
+      // Priority 1: 100% Free Baileys Direct Delivery (Zero Meta charges, Zero 24-hour window limits!)
+      delivery = await deliverAdminAlertViaBaileys(to, text);
       if (!delivery?.ok) {
-        const bOut = await deliverAdminAlertViaBaileys(to, text);
-        if (bOut?.ok) {
-          return res.json({ ok: true, delivery: bOut });
-        }
+        delivery = await sendWhatsApp(to, text, { metaOnly: true });
       }
     } else {
       delivery = await sendAdminWhatsApp(text);
@@ -19521,6 +19633,77 @@ app.post("/api/channel-pair", async (req, res) => {
     const { phone = "233547100951" } = req.body || {};
     const out = await initBaileysChannelClient({ forceReset: true, requestPairForPhone: phone });
     return res.json(out);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message });
+  }
+});
+
+app.get("/api/baileys-status", async (req, res) => {
+  try {
+    const sock = getActiveAdminBaileysSock();
+    const rawId = sock?.user?.id || "";
+    const linkedDigits = rawId ? rawId.split("@")[0].split(":")[0].replace(/\D/g, "") : "";
+    const linkedPhone = linkedDigits.startsWith("233") && linkedDigits.length === 12
+      ? `0${linkedDigits.slice(3)}`
+      : linkedDigits;
+    return res.json({
+      ok: true,
+      connected: Boolean(baileysChannelReady && sock),
+      connecting: Boolean(baileysChannelConnecting),
+      linkedPhone: linkedPhone || null,
+      linkedName: sock?.user?.name || null,
+      jid: rawId || null,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message });
+  }
+});
+
+app.post("/api/baileys-disconnect", async (req, res) => {
+  try {
+    if (baileysChannelSock) {
+      try {
+        baileysChannelSock.ev.removeAllListeners("connection.update");
+        baileysChannelSock.ev.removeAllListeners("creds.update");
+        baileysChannelSock.ev.removeAllListeners("messages.upsert");
+        if (baileysChannelSock.ws) baileysChannelSock.ws.close();
+      } catch (_) {}
+      baileysChannelSock = null;
+    }
+    baileysChannelReady = false;
+    baileysChannelConnecting = false;
+    if (fsChannel.existsSync(BAILEYS_AUTH_DIR)) {
+      try { fsChannel.rmSync(BAILEYS_AUTH_DIR, { recursive: true, force: true }); } catch (_) {}
+    }
+    await supabase.from("settings").delete().eq("key", "baileys_channel_auth_bundle");
+    return res.json({ ok: true, connected: false });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message });
+  }
+});
+
+app.post("/api/baileys-test", async (req, res) => {
+  try {
+    const { to = "" } = req.body || {};
+    let target = String(to || "").trim();
+    if (!target) {
+      const { data: sRow } = await supabase
+        .from("settings")
+        .select("value")
+        .in("key", ["admin_whatsapp_number", "admin_alert_phone"])
+        .limit(1)
+        .maybeSingle();
+      target = sRow?.value || "233547680599";
+    }
+    const testText =
+      `✅ *BAILEYS FREE ADMIN & CO-PILOT CONNECTED!* 🎉\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Cost:* 100% Free Forever (GH₵ 0.00)\n` +
+      `• *Admin Order Alerts:* Active 24/7\n` +
+      `• *Stony Co-Pilot:* Active (Chat naturally here!)\n` +
+      `• *Customer Chats:* Untouched & Protected 🛡️`;
+    const out = await deliverAdminAlertViaBaileys(target, testText);
+    return res.json({ ok: Boolean(out?.ok), delivery: out });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message });
   }
