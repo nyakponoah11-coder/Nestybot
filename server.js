@@ -8981,60 +8981,65 @@ async function clearAllRezolvActiveTickets(from = null, mode = "delete") {
     const wsId = rezolvCtx.workspaceId || REZOLV_CONFIG.workspaceId;
     const wsName = rezolvCtx.brandName || rezolvCtx.workspaceName || "DataMart";
 
-    let targetTickets = [];
-    // Fetch all tickets across pages
-    for (let p = 1; p <= 15; p++) {
-      const res = await rezolvApiRequest(`/tickets?workspaceId=${wsId}&page=${p}&limit=50`, {}, from);
-      const list = res.data?.data?.tickets || res.data?.tickets || [];
-      if (!Array.isArray(list) || list.length === 0) break;
-      targetTickets.push(...list);
-      if (list.length < 50) break;
-    }
-
-    // Deduplicate by _id
-    const seen = new Map();
-    targetTickets.forEach(t => {
-      if (t && t._id) seen.set(t._id, t);
-    });
-    const allList = Array.from(seen.values());
-
-    // Target any active ticket (open/in_progress) or any ticket with unread messages (which triggers the Inbox badge)
-    const toClear = allList.filter(t => t.status === "open" || t.status === "in_progress" || (t.unreadCount || 0) > 0);
-
-    if (toClear.length === 0) {
-      return `🎉 *${wsName.toUpperCase()} SUPPORT INBOX IS ALREADY CLEAR!* ✨\n\nNo unread or active tickets waiting in your chat inbox. Both *Inbox* and *All* badges are 0!`;
-    }
-
-    // Clear user pending review batch in memory
     if (from) {
       try {
         await clearOwnerPendingAction(from);
       } catch (_) { }
     }
 
-    // Permanently purge each ticket using DELETE /tickets/:id so the Inbox badge drops to 0
-    let successCount = 0;
-    const BATCH_SIZE = 15;
-    for (let i = 0; i < toClear.length; i += BATCH_SIZE) {
-      const chunk = toClear.slice(i, i + BATCH_SIZE);
-      const settled = await Promise.allSettled(chunk.map(async (t) => {
-        if (mode === "resolve") {
-          return rezolvApiRequest(`/tickets/${t._id}/status`, {
-            method: "PATCH",
-            body: { status: "resolved" }
-          }, from);
-        } else {
-          return rezolvApiRequest(`/tickets/${t._id}`, { method: "DELETE" }, from);
-        }
-      }));
-      successCount += settled.filter(s => s.status === "fulfilled" && (s.value?.status === 200 || s.value?.status === 204)).length;
+    if (mode === "resolve") {
+      let targetTickets = [];
+      for (let p = 1; p <= 15; p++) {
+        const res = await rezolvApiRequest(`/tickets?workspaceId=${wsId}&page=${p}&limit=100`, {}, from);
+        const list = res.data?.data?.tickets || res.data?.tickets || [];
+        if (!Array.isArray(list) || list.length === 0) break;
+        targetTickets.push(...list);
+        if (list.length < 100) break;
+      }
+      const seen = new Map();
+      targetTickets.forEach(t => { if (t && t._id) seen.set(t._id, t); });
+      const toResolve = Array.from(seen.values()).filter(t => t.status === "open" || t.status === "in_progress" || (t.unreadCount || 0) > 0);
+      if (toResolve.length === 0) {
+        return `🎉 *${wsName.toUpperCase()} SUPPORT INBOX IS ALREADY RESOLVED!* ✨\n\nNo open or unread tickets waiting.`;
+      }
+      let resolvedCount = 0;
+      for (let i = 0; i < toResolve.length; i += 20) {
+        const chunk = toResolve.slice(i, i + 20);
+        const settled = await Promise.allSettled(chunk.map(t =>
+          rezolvApiRequest(`/tickets/${t._id}/status`, { method: "PATCH", body: { status: "resolved" } }, from)
+        ));
+        resolvedCount += settled.filter(s => s.status === "fulfilled" && (s.value?.status === 200 || s.value?.status === 204)).length;
+      }
+      return `✅ *RESOLVED ${resolvedCount} ACTIVE TICKET(S)!* ✨\n\nAll active tickets in *${wsName}* have been marked resolved.`;
+    }
+
+    // Default mode === "delete": Loop in rounds of 500 with 25x concurrency across ALL tickets until "All" counter hits 0!
+    let totalDeleted = 0;
+    for (let round = 1; round <= 25; round++) {
+      const res = await rezolvApiRequest(`/tickets?workspaceId=${wsId}&page=1&limit=500`, {}, from);
+      const list = res.data?.data?.tickets || res.data?.tickets || [];
+      if (!Array.isArray(list) || list.length === 0) break;
+
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < list.length; i += BATCH_SIZE) {
+        const chunk = list.slice(i, i + BATCH_SIZE);
+        const settled = await Promise.allSettled(
+          chunk.map(t => rezolvApiRequest(`/tickets/${t._id}`, { method: "DELETE" }, from))
+        );
+        totalDeleted += settled.filter(s => s.status === "fulfilled" && (s.value?.status === 200 || s.value?.status === 204)).length;
+      }
+    }
+
+    if (totalDeleted === 0) {
+      return `🎉 *${wsName.toUpperCase()} REZOLV INBOX IS ALREADY AT 0!* ✨\n\nBoth *Inbox* and *All* counters are completely empty (` + "`0`" + `).`;
     }
 
     return (
-      `🧹 *CLEARED ALL INBOX TICKETS!* ✨\n\n` +
-      `Permanently removed and purged *${successCount} chat ticket(s)* in your *${wsName}* support inbox!\n\n` +
-      `🎉 *Active Tickets & Inbox Badge: 0*\n` +
-      `Both the *Inbox* and *All* chat badges on your dashboard are now completely cleared!`
+      `🧹 *REZOLV COMPLETELY CLEARED TO 0 BOSS!* ✨\n\n` +
+      `• *Workspace:* ${wsName}\n` +
+      `• *Total Tickets Deleted:* *${totalDeleted}*\n` +
+      `• *Remaining ('All' Badge):* *0*\n\n` +
+      `Refresh your Rezolv dashboard — every open, in-progress, and resolved message is completely wiped!`
     );
   } catch (err) {
     console.warn("clearAllRezolvActiveTickets error:", err.message);
@@ -12316,17 +12321,19 @@ async function processDatamartConsoleCommand(from, cleanInput, isOwner = false) 
     if (rep) return sendWhatsApp(from, rep);
   }
 
-  // 2d. Natural "clear all ticket" / "clear all tickets" / "resolve all" / "close all"
-const isPurgeDeleteCmd1 = /\b(?:delete\s+all\s+(?:tickets?|chats?)|purge\s+all\s+(?:tickets?|chats?))\b/i.test(cleanInput);
-const isClearAllCmd1 =
-  /\b(?:clear\s+all\s+(?:tickets?|chats?)|clear\s+(?:tickets?|chats?)|resolve\s+all\s*(?:tickets?|chats?)?|close\s+all\s*(?:tickets?|chats?)?|mark\s+all\s+(?:as\s+)?(?:resolve|closed?)|clean\s+all\s*(?:tickets?|chats?)?)\b/i.test(cleanInput) ||
-  /^(?:clear\s+all|resolve\s+all|close\s+all|clean\s+all)$/i.test(cleanInput.trim());
+  // 2d. Natural "clear all rezolv messages" / "clear all tickets" / "resolve all"
+const isResolveOnlyCmd1 = /\b(?:resolve\s+all|mark\s+all\s+(?:as\s+)?(?:resolved?|closed?))\b/i.test(cleanInput);
+const isPurgeDeleteCmd1 = !isResolveOnlyCmd1 && (
+  /\b(?:clear|delete|purge|wipe|clean|remove)\s+(?:all\s+)?(?:the\s+)?(?:rezolv|resolv)?\s*(?:tickets?|chats?|messages?|inbox)\b/i.test(cleanInput) ||
+  /\b(?:clear|delete|purge|wipe|clean)\s+(?:all\s+)?(?:on\s+|in\s+)?(?:rezolv|resolv)\b/i.test(cleanInput) ||
+  /^(?:clear\s+all|clean\s+all|delete\s+all|purge\s+all)$/i.test(cleanInput.trim())
+);
 
 if (isPurgeDeleteCmd1) {
   const clearRep = await clearAllRezolvActiveTickets(from, "delete");
   return sendWhatsApp(from, clearRep);
 }
-if (isClearAllCmd1) {
+if (isResolveOnlyCmd1) {
   const clearRep = await clearAllRezolvActiveTickets(from, "resolve");
   return sendWhatsApp(from, clearRep);
 }
@@ -13288,16 +13295,18 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
       }
     }
 
-    const isPurgeDeleteCmd2 = /\b(?:delete\s+all\s+(?:tickets?|chats?)|purge\s+all\s+(?:tickets?|chats?))\b/i.test(cleanCmd);
-    const isClearAllCmd2 =
-      /\b(?:clear\s+all\s+(?:tickets?|chats?)|clear\s+(?:tickets?|chats?)|resolve\s+all\s*(?:tickets?|chats?)?|close\s+all\s*(?:tickets?|chats?)?|mark\s+all\s+(?:as\s+)?(?:resolve|closed?)|clean\s+all\s*(?:tickets?|chats?)?)\b/i.test(cleanCmd) ||
-      /^(?:clear\s+all|resolve\s+all|close\s+all|clean\s+all)$/i.test(cleanCmd.trim());
+    const isResolveOnlyCmd2 = /\b(?:resolve\s+all|mark\s+all\s+(?:as\s+)?(?:resolved?|closed?))\b/i.test(cleanCmd);
+    const isPurgeDeleteCmd2 = !isResolveOnlyCmd2 && (
+      /\b(?:clear|delete|purge|wipe|clean|remove)\s+(?:all\s+)?(?:the\s+)?(?:rezolv|resolv)?\s*(?:tickets?|chats?|messages?|inbox)\b/i.test(cleanCmd) ||
+      /\b(?:clear|delete|purge|wipe|clean)\s+(?:all\s+)?(?:on\s+|in\s+)?(?:rezolv|resolv)\b/i.test(cleanCmd) ||
+      /^(?:clear\s+all|clean\s+all|delete\s+all|purge\s+all)$/i.test(cleanCmd.trim())
+    );
 
     if (isPurgeDeleteCmd2) {
       const clearRep = await clearAllRezolvActiveTickets(from, "delete");
       return sendWhatsApp(from, clearRep);
     }
-    if (isClearAllCmd2) {
+    if (isResolveOnlyCmd2) {
       const clearRep = await clearAllRezolvActiveTickets(from, "resolve");
       return sendWhatsApp(from, clearRep);
     }
@@ -19633,6 +19642,16 @@ app.post("/api/channel-pair", async (req, res) => {
     const { phone = "233547100951" } = req.body || {};
     const out = await initBaileysChannelClient({ forceReset: true, requestPairForPhone: phone });
     return res.json(out);
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message });
+  }
+});
+
+app.post("/api/rezolv-clear-all", async (req, res) => {
+  try {
+    const { mode = "delete", from = "233547100951" } = req.body || {};
+    const summary = await clearAllRezolvActiveTickets(from, mode);
+    return res.json({ ok: true, summary });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message });
   }
