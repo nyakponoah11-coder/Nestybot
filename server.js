@@ -7738,7 +7738,7 @@ async function getDatamartAuthToken(callerPhone = null, forceRefresh = false) {
         let acc = null;
         try { acc = JSON.parse(row.value); } catch (_) { }
         if (acc) {
-          let userToken = acc.token;
+          let userToken = forceRefresh ? null : acc.token;
           if (forceRefresh || !userToken || isDatamartJwtExpired(userToken)) {
             if (acc.email && acc.password) {
               const res = await fetch("https://api.datamartgh.shop/api/v1/login", {
@@ -7746,7 +7746,7 @@ async function getDatamartAuthToken(callerPhone = null, forceRefresh = false) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ email: acc.email, password: acc.password })
               });
-              const data = await res.json();
+              const data = await res.json().catch(() => ({}));
               if (data?.token) {
                 userToken = data.token;
                 acc.token = userToken;
