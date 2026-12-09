@@ -6953,6 +6953,17 @@ async function executeOwnerDirectAction(type, payload = {}) {
       return report || `Delivery check completed for ${JSON.stringify(ids)}.`;
     }
 
+    // 28b. DataMart "Not Received" 5-by-5 Date Batch Check & Auto-Resolve
+    if (cleanType === "datamart_not_received_batch" || cleanType === "not_received_batch" || cleanType === "datamart_not_received") {
+      const rawDateText = payload.date || payload.dateRange || payload.filter || "";
+      const explicitDate = (payload.from || payload.to)
+        ? { from: payload.from || "", to: payload.to || "", label: payload.label || payload.from || "Selected Date" }
+        : null;
+      const bSize = Math.min(10, Math.max(1, Number(payload.limit || payload.batchSize || 5)));
+      const caller = payload.fromPhone || payload.callerPhone || null;
+      return await processDatamartNotReceivedBatch(caller, rawDateText, bSize, null, explicitDate);
+    }
+
     // 29. DataMart Customer / Agent Search
     if (cleanType === "datamart_search_customer" || cleanType === "datamart_search" || cleanType === "datamart_investigate") {
       const q = payload.query || payload.phone || payload.email || payload.name;
@@ -10187,6 +10198,447 @@ async function executeDatamartDeliveryCheck(portalOrderIds, callerPhone = null) 
     finalActionMessage;
 }
 
+/* =========================================================
+   DATAMART "NOT RECEIVED" 5-BY-5 DATE BATCH CHECKER & RESOLVER
+========================================================= */
+
+const notReceivedBatchSessions = new Map(); // normPhone -> { from, to, label, checkedIds: Set, batchNum, totalResolved, updatedAt }
+
+function formatAccraDateYMD(daysOffset = 0) {
+  const dt = new Date(Date.now() + daysOffset * 24 * 60 * 60 * 1000);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Accra",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(dt);
+  const y = parts.find(p => p.type === "year")?.value;
+  const m = parts.find(p => p.type === "month")?.value;
+  const d = parts.find(p => p.type === "day")?.value;
+  return `${y}-${m}-${d}`;
+}
+
+function formatPrettyYMD(ymd) {
+  if (!ymd) return "";
+  try {
+    const dt = new Date(`${ymd}T12:00:00Z`);
+    return dt.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "Africa/Accra" });
+  } catch (_) {
+    return ymd;
+  }
+}
+
+function parseSingleDateToken(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  const iso = s.match(/\b(20\d{2})-(\d{1,2})-(\d{1,2})\b/);
+  if (iso) {
+    const mm = String(iso[2]).padStart(2, "0");
+    const dd = String(iso[3]).padStart(2, "0");
+    return `${iso[1]}-${mm}-${dd}`;
+  }
+  const slash = s.match(/\b(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](20\d{2}|\d{2}))?\b/);
+  if (slash) {
+    let a = parseInt(slash[1], 10);
+    let b = parseInt(slash[2], 10);
+    let yr = slash[3] ? (slash[3].length === 2 ? `20${slash[3]}` : slash[3]) : formatAccraDateYMD(0).slice(0, 4);
+    const curMonth = parseInt(formatAccraDateYMD(0).slice(5, 7), 10);
+    let day = a, month = b;
+    if (b > 12 && a <= 12) {
+      month = a; day = b;
+    } else if (a > 12 && b <= 12) {
+      day = a; month = b;
+    } else if (a === curMonth && b !== curMonth) {
+      month = a; day = b;
+    }
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${yr}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    }
+  }
+  const MONTHS = {
+    jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+    may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+    sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
+  };
+  const mPat = "(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+  const dFirst = s.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+${mPat}(?:\\s*,?\\s*(20\\d{2}))?\\b`, "i"));
+  const mFirst = s.match(new RegExp(`\\b${mPat}\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*,?\\s*(20\\d{2}))?\\b`, "i"));
+  if (dFirst || mFirst) {
+    const dayNum = parseInt(dFirst ? dFirst[1] : mFirst[2], 10);
+    const monStr = (dFirst ? dFirst[2] : mFirst[1]).toLowerCase();
+    const monthNum = MONTHS[monStr];
+    const todayYmd = formatAccraDateYMD(0);
+    let yearNum = parseInt((dFirst ? dFirst[3] : mFirst[3]) || todayYmd.slice(0, 4), 10);
+    if (monthNum && dayNum >= 1 && dayNum <= 31) {
+      let cand = `${yearNum}-${String(monthNum).padStart(2, "0")}-${String(dayNum).padStart(2, "0")}`;
+      if (!(dFirst ? dFirst[3] : mFirst[3]) && cand > formatAccraDateYMD(1)) {
+        cand = `${yearNum - 1}-${String(monthNum).padStart(2, "0")}-${String(dayNum).padStart(2, "0")}`;
+      }
+      return cand;
+    }
+  }
+  return null;
+}
+
+function parseNotReceivedDateQuery(rawText = "", prevSession = null) {
+  const txt = String(rawText || "").trim();
+  const lower = txt.toLowerCase();
+
+  if (/\ball\s*dates?\b/i.test(lower) || /\b(?:not\s*received|complaints?)\s+all\b/i.test(lower)) {
+    return { from: "", to: "", label: "All Dates", explicit: true };
+  }
+  if (/\btoday\b/i.test(lower)) {
+    const d = formatAccraDateYMD(0);
+    return { from: d, to: d, label: `Today (${formatPrettyYMD(d)})`, explicit: true };
+  }
+  if (/\byesterday\b/i.test(lower)) {
+    const d = formatAccraDateYMD(-1);
+    return { from: d, to: d, label: `Yesterday (${formatPrettyYMD(d)})`, explicit: true };
+  }
+  if (/\b(?:last\s*7\s*days?|7\s*days?|this\s*week|past\s*week)\b/i.test(lower)) {
+    const f = formatAccraDateYMD(-6);
+    const t = formatAccraDateYMD(0);
+    return { from: f, to: t, label: `Last 7 Days (${formatPrettyYMD(f)} – ${formatPrettyYMD(t)})`, explicit: true };
+  }
+
+  // Range: "... <date1> to/- <date2>"
+  const rangeMatch = txt.match(/(.+?)\s+(?:to|through|until|-)\s+(.+)/i);
+  if (rangeMatch) {
+    const d1 = parseSingleDateToken(rangeMatch[1]);
+    const d2 = parseSingleDateToken(rangeMatch[2]);
+    if (d1 && d2) {
+      const f = d1 <= d2 ? d1 : d2;
+      const t = d1 <= d2 ? d2 : d1;
+      return {
+        from: f,
+        to: t,
+        label: f === t ? formatPrettyYMD(f) : `${formatPrettyYMD(f)} – ${formatPrettyYMD(t)}`,
+        explicit: true
+      };
+    }
+  }
+
+  const single = parseSingleDateToken(txt);
+  if (single) {
+    return { from: single, to: single, label: formatPrettyYMD(single), explicit: true };
+  }
+
+  // If continuing (e.g. "next 5", "more", "next"), reuse previously selected date filter
+  if (prevSession && (Date.now() - (prevSession.updatedAt || 0) < 6 * 60 * 60 * 1000)) {
+    return {
+      from: prevSession.from || "",
+      to: prevSession.to || "",
+      label: prevSession.label || "All Dates",
+      explicit: false
+    };
+  }
+
+  return { from: "", to: "", label: "All Dates", explicit: false };
+}
+
+async function getNotReceivedBatchSession(callerPhone) {
+  const norm = normalizeBotPhone(callerPhone || "default");
+  let sess = notReceivedBatchSessions.get(norm);
+  if (sess && Date.now() - (sess.updatedAt || 0) < 6 * 60 * 60 * 1000) {
+    return sess;
+  }
+  try {
+    const { data: row } = await supabase
+      .from("settings")
+      .select("value")
+      .eq("key", `not_received_batch_${norm}`)
+      .maybeSingle();
+    if (row?.value) {
+      const parsed = typeof row.value === "string" ? JSON.parse(row.value) : row.value;
+      if (parsed && Date.now() - (parsed.updatedAt || 0) < 6 * 60 * 60 * 1000) {
+        sess = {
+          from: parsed.from || "",
+          to: parsed.to || "",
+          label: parsed.label || "All Dates",
+          batchNum: Number(parsed.batchNum || 0),
+          totalResolved: Number(parsed.totalResolved || 0),
+          checkedIds: new Set(Array.isArray(parsed.checkedIds) ? parsed.checkedIds : []),
+          updatedAt: parsed.updatedAt || Date.now()
+        };
+        notReceivedBatchSessions.set(norm, sess);
+        return sess;
+      }
+    }
+  } catch (_) { }
+  return null;
+}
+
+async function saveNotReceivedBatchSession(callerPhone, sess) {
+  const norm = normalizeBotPhone(callerPhone || "default");
+  notReceivedBatchSessions.set(norm, sess);
+  try {
+    const payload = {
+      from: sess.from || "",
+      to: sess.to || "",
+      label: sess.label || "All Dates",
+      batchNum: sess.batchNum || 0,
+      totalResolved: sess.totalResolved || 0,
+      checkedIds: Array.from(sess.checkedIds || []).slice(-250),
+      updatedAt: sess.updatedAt || Date.now()
+    };
+    await supabase.from("settings").upsert(
+      { key: `not_received_batch_${norm}`, value: JSON.stringify(payload), updated_at: new Date().toISOString() },
+      { onConflict: "key" }
+    );
+  } catch (_) { }
+}
+
+async function processDatamartNotReceivedBatch(callerPhone = null, rawInput = "", batchSize = 5, sendProgress = null, explicitDate = null) {
+  try {
+    const prevSess = await getNotReceivedBatchSession(callerPhone);
+    let parsedDate;
+    if (explicitDate && (explicitDate.from !== undefined || explicitDate.to !== undefined)) {
+      parsedDate = {
+        from: explicitDate.from || "",
+        to: explicitDate.to || "",
+        label: explicitDate.label || (explicitDate.from ? formatPrettyYMD(explicitDate.from) : "All Dates"),
+        explicit: true
+      };
+    } else {
+      parsedDate = parseNotReceivedDateQuery(rawInput, prevSess);
+    }
+
+    const isSameFilter = prevSess && prevSess.from === parsedDate.from && prevSess.to === parsedDate.to;
+    const resetRequested = /\b(?:reset|restart|start\s*over|fresh)\b/i.test(String(rawInput || ""));
+
+    const sess = (!isSameFilter || resetRequested)
+      ? {
+          from: parsedDate.from,
+          to: parsedDate.to,
+          label: parsedDate.label,
+          batchNum: 0,
+          totalResolved: 0,
+          checkedIds: new Set(),
+          updatedAt: Date.now()
+        }
+      : {
+          ...prevSess,
+          label: parsedDate.label || prevSess.label,
+          updatedAt: Date.now()
+        };
+
+    const qs = `status=pending&limit=200${sess.from ? `&from=${encodeURIComponent(sess.from)}` : ""}${sess.to ? `&to=${encodeURIComponent(sess.to)}` : ""}`;
+    const listResp = await fetchDatamartSupportEndpoint(`/api/support/not-received?${qs}`, {}, callerPhone);
+    if (!listResp || listResp.status !== "success") {
+      return `⚠️ Could not fetch DataMart "Not Received" reports (${listResp?.message || "check DataMart login session"}).`;
+    }
+
+    const reports = Array.isArray(listResp.data?.reports) ? listResp.data.reports : [];
+    const totalPendingForFilter = Number(listResp.data?.counts?.pending ?? reports.length);
+    const totalResolvedForFilter = Number(listResp.data?.counts?.resolved ?? 0);
+
+    const unchecked = reports.filter(r => r && r._id && !sess.checkedIds.has(String(r._id)));
+    const batch = unchecked.slice(0, Math.min(10, Math.max(1, Number(batchSize) || 5)));
+
+    if (batch.length === 0) {
+      await saveNotReceivedBatchSession(callerPhone, sess);
+      return (
+        `🎉 *DATAMART "NOT RECEIVED" ALL CLEAR!* ✨\n` +
+        `📅 *Date Filter:* ${sess.label}\n` +
+        `• ⏳ *Pending Remaining:* ${totalPendingForFilter}\n` +
+        `• ✅ *Resolved in Date Filter:* ${totalResolvedForFilter}\n` +
+        (sess.totalResolved > 0 ? `• 🧹 *Resolved by Bot This Session:* ${sess.totalResolved}\n` : "") +
+        `\n💡 Pick another date anytime: *not received today*, *not received yesterday*, *not received 08/12/2026*, or *not received all dates*.`
+      );
+    }
+
+    if (typeof sendProgress === "function") {
+      const nextNum = (sess.batchNum || 0) + 1;
+      await sendProgress(
+        `⏳ *Not Received Batch #${nextNum}* (${batch.length} item${batch.length > 1 ? "s" : ""})\n` +
+        `📅 *Date:* ${sess.label}\n` +
+        `🔍 Copying Portal IDs & running Yello server delivery checks, then marking all ${batch.length} resolved...`
+      ).catch(() => {});
+    }
+
+    // Step 1: Collect unique numeric Portal IDs & start delivery checks in parallel
+    const uniqueTrackIds = [...new Set(
+      batch.map(r => String(r.trackId || "").trim()).filter(Boolean)
+    )];
+
+    const checkByTrackId = new Map();
+    await Promise.all(uniqueTrackIds.map(async (tid) => {
+      const isNumericTid = /^\d{4,10}$/.test(tid);
+      if (!isNumericTid) {
+        let subMsg = "Non-Yello / External Track ID";
+        try {
+          const subRes = await fetchDatamartSupportEndpoint(`/api/support/portal-submitted/${encodeURIComponent(tid)}`, {}, callerPhone);
+          if (subRes?.message || subRes?.data?.message) {
+            subMsg = subRes.message || subRes.data.message;
+          }
+        } catch (_) {}
+        checkByTrackId.set(tid, { tid, isNumeric: false, submittedNote: subMsg });
+        return;
+      }
+
+      const startRes = await fetchDatamartSupportEndpoint("/api/support/delivery-check/start", {
+        method: "POST",
+        body: { portalOrderId: Number(tid) }
+      }, callerPhone);
+      const jobId = startRes?.data?.jobId || startRes?.jobId || null;
+      checkByTrackId.set(tid, {
+        tid,
+        isNumeric: true,
+        jobId,
+        result: null,
+        syncResult: null,
+        error: jobId ? null : (startRes?.message || "Could not start delivery check")
+      });
+    }));
+
+    // Step 2: Poll all active delivery check jobs until complete (max ~45s)
+    for (let cycle = 0; cycle < 30; cycle++) {
+      const pendingJobs = [...checkByTrackId.values()].filter(c => c.jobId && !c.result && !c.error);
+      if (pendingJobs.length === 0) break;
+      await new Promise(r => setTimeout(r, 1500));
+
+      await Promise.all(pendingJobs.map(async (entry) => {
+        try {
+          const jRes = await fetchDatamartSupportEndpoint(`/api/support/delivery-check/job/${entry.jobId}`, {}, callerPhone);
+          const st = jRes?.data?.jobStatus;
+          if (st === "done" || st === "completed") {
+            entry.result = jRes.data.result || {};
+            if (Array.isArray(entry.result.items) && entry.result.items.length > 0) {
+              const needsSync = (entry.result.needsUpdate || 0) > 0 || entry.result.items.some(it => it.needsUpdate);
+              if (needsSync) {
+                try {
+                  const applyRes = await fetchDatamartSupportEndpoint("/api/support/delivery-check/apply", {
+                    method: "POST",
+                    body: { portalOrderId: Number(entry.tid), items: entry.result.items }
+                  }, callerPhone);
+                  entry.syncResult = applyRes?.data || applyRes;
+                } catch (_) {}
+              }
+            }
+          } else if (st === "failed" || st === "error") {
+            entry.error = jRes?.data?.error || "Yello server check failed";
+          }
+        } catch (_) {}
+      }));
+    }
+
+    // Step 3: Automatically mark all 5 checked reports as RESOLVED on Not Received
+    const resolveResults = await Promise.all(batch.map(async (rep) => {
+      try {
+        const res = await fetchDatamartSupportEndpoint(`/api/support/not-received/${rep._id}/resolve`, {
+          method: "POST",
+          body: {}
+        }, callerPhone);
+        const ok = res?.status === "success" || res?.success === true;
+        return { id: rep._id, ok, error: ok ? null : (res?.message || res?.error || "Resolve failed") };
+      } catch (err) {
+        return { id: rep._id, ok: false, error: err.message };
+      }
+    }));
+
+    const resolvedMap = new Map(resolveResults.map(r => [String(r.id), r]));
+    const resolvedSuccessCount = resolveResults.filter(r => r.ok).length;
+
+    sess.batchNum = (sess.batchNum || 0) + 1;
+    sess.totalResolved = (sess.totalResolved || 0) + resolvedSuccessCount;
+    sess.updatedAt = Date.now();
+    batch.forEach(r => sess.checkedIds.add(String(r._id)));
+    await saveNotReceivedBatchSession(callerPhone, sess);
+
+    const remainingEstimate = Math.max(0, totalPendingForFilter - resolvedSuccessCount);
+
+    // Step 4: Format complete feedback for each of the 5 items
+    const numEmojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"];
+    let itemsText = "";
+    let deliveredReportsCount = 0;
+    let failedReportsCount = 0;
+    let queuedReportsCount = 0;
+
+    batch.forEach((rep, idx) => {
+      const emoji = numEmojis[idx] || `•`;
+      const tid = String(rep.trackId || "N/A").trim();
+      const checkInfo = checkByTrackId.get(tid);
+      const rState = resolvedMap.get(String(rep._id));
+      const phoneDigits = String(rep.phone || "").replace(/\D/g, "");
+      const phoneTail = phoneDigits.slice(-9);
+
+      let dcStatusLine = "";
+      if (!checkInfo) {
+        dcStatusLine = `⚠️ Delivery Check: Missing Track ID`;
+      } else if (!checkInfo.isNumeric) {
+        dcStatusLine = `ℹ️ ${rep.network || "Non-Yello"} (${tid}): ${checkInfo.submittedNote}`;
+      } else if (checkInfo.error) {
+        dcStatusLine = `⚠️ Delivery Check: ${checkInfo.error}`;
+      } else if (!checkInfo.result) {
+        dcStatusLine = `⏳ Delivery Check: Timed out on Yello server`;
+      } else {
+        const res = checkInfo.result;
+        const bTotal = res.totalItems || 0;
+        const bSent = res.sent || 0;
+        const bFailed = res.failed || 0;
+        const batchNo = res.batchNumber ? `Batch #${res.batchNumber}` : "No batch #";
+        const autoApplied = checkInfo.syncResult?.ordersCompleted || checkInfo.syncResult?.data?.ordersCompleted || 0;
+        const appliedNote = autoApplied > 0 ? ` ⚡ *Auto-Completed ${autoApplied}*` : "";
+        const isQueued = res.notProcessedYet || bTotal === 0 || (bSent === 0 && bFailed === 0 && bTotal === 0);
+
+        const matchedItem = Array.isArray(res.items) && phoneTail
+          ? res.items.find(it => String(it.phone || "").replace(/\D/g, "").endsWith(phoneTail))
+          : null;
+        const custLineStatus = matchedItem
+          ? ` | 📞 ${rep.phone}: *${String(matchedItem.status || "").toUpperCase()}*`
+          : "";
+
+        if (isQueued) {
+          queuedReportsCount++;
+          dcStatusLine = `⏳ *QUEUED AT VENDOR* (${batchNo})${custLineStatus}`;
+        } else if (res.allDelivered && bTotal > 0) {
+          deliveredReportsCount++;
+          dcStatusLine = `✅ *ALL DELIVERED* (${bSent}/${bTotal} Sent · ${batchNo})${custLineStatus}${appliedNote}`;
+        } else if (bFailed > 0) {
+          failedReportsCount++;
+          const failedPhones = (res.items || [])
+            .filter(it => !["sent", "delivered"].includes(String(it.status || "").toLowerCase()))
+            .slice(0, 4)
+            .map(it => it.phone)
+            .filter(Boolean);
+          dcStatusLine = `❌ *PARTIAL/FAILED* (${bSent}/${bTotal} Sent, ${bFailed} Failed · ${batchNo})${custLineStatus}${failedPhones.length ? `\n   Failed: ${failedPhones.join(", ")}` : ""}${appliedNote}`;
+        } else {
+          queuedReportsCount++;
+          dcStatusLine = `⏳ *PROCESSING* (${bSent}/${bTotal} Sent · ${batchNo})${custLineStatus}${appliedNote}`;
+        }
+      }
+
+      const resolvedLine = rState?.ok
+        ? `✅ *Resolved*`
+        : `⚠️ *Resolve Error:* ${rState?.error || "Failed"}`;
+
+      itemsText +=
+        `${emoji} *#${tid}* · *${rep.phone || "N/A"}* (${rep.network || "YELLO"} ${rep.capacity || ""}GB · our: ${rep.ourStatus || "N/A"})\n` +
+        `   • Ref: ${rep.reference || "N/A"}\n` +
+        `   • Yello Check: ${dcStatusLine}\n` +
+        `   • Not Received: ${resolvedLine}\n\n`;
+    });
+
+    const footerAction = remainingEstimate > 0
+      ? `👉 Reply *next 5* (or *next*) to check & resolve the next 5 reports!\n💡 Or pick another date: *not received today*, *not received yesterday*, *not received 08/12/2026*`
+      : `🎉 *All pending reports for ${sess.label} are now cleared!*`;
+
+    return (
+      `📦 *NOT RECEIVED — BATCH #${sess.batchNum} REPORT*\n` +
+      `📅 *Date Filter:* ${sess.label}\n` +
+      `━━━━━━━━━━━━━━━━━━━━━\n` +
+      `• 🔍 *Checked:* ${batch.length} | ✅ *Resolved:* ${resolvedSuccessCount}/${batch.length}\n` +
+      `• 📊 *Yello Verdict:* ✅ ${deliveredReportsCount} Delivered | ❌ ${failedReportsCount} Failed | ⏳ ${queuedReportsCount} Queued/Other\n` +
+      `• 🗂️ *Pending Remaining (${sess.label}):* *${remainingEstimate}*\n\n` +
+      `${itemsText}` +
+      footerAction
+    );
+  } catch (err) {
+    console.error("processDatamartNotReceivedBatch error:", err);
+    return `⚠️ Error running Not Received batch check: ${err.message}`;
+  }
+}
+
 async function executeDatamartMomoClaimsQuery(rawQuery, callerPhone = null) {
   let q = String(rawQuery || "").trim();
   q = q.replace(/^(?:datamart|dm)\s+/i, "");
@@ -12633,20 +13085,20 @@ if (isMomoClaimsCommand || isDirectMomoTrxId) {
   if (report) return sendWhatsApp(from, report);
 }
 
-// 9. Not Received / Complaints
-if (/^(?:not\s*received|complaints?|missing)$/i.test(cleanInput)) {
-  const resp = await fetchDatamartSupportEndpoint('/api/support/not-received', {}, from);
-  const reports = resp?.data?.reports || [];
-  if (reports.length === 0) return sendWhatsApp(from, `🎉 *[DATAMART MODE]* No unresolved "Not Received" complaints!`);
-  let out = `⚠️ *[DATAMART MODE] NOT RECEIVED COMPLAINTS (${reports.length}):*\n\n`;
-  reports.slice(0, 5).forEach((r, idx) => {
-    const num = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"][idx] || `•`;
-    out += `${num} *TrackID:* *${r.trackId || "N/A"}* | *Ref:* ${r.reference || "N/A"}\n` +
-      `• Recipient: *${r.phone}* (${r.network} ${r.capacity || ""}GB)\n` +
-      `• Order Status: *${(r.ourStatus || "pending").toUpperCase()}*\n\n`;
-  });
-  out += `💡 Reply with order reference or ID to run a delivery check!`;
-  return sendWhatsApp(from, out);
+// 9. Not Received 5-by-5 Date Batch Check & Auto-Resolve
+const isNotReceivedCmd = /\b(?:not\s*received|not\s*recieved|complaints?|missing\s*data)\b/i.test(cleanInput);
+const isBatchNextCmd = /^(?:next|next\s*\d+|more|continue|another\s*\d+|check\s*next\s*\d*|batch\s*\d+)$/i.test(cleanInput.trim());
+const activeNrSess = isBatchNextCmd ? await getNotReceivedBatchSession(from) : null;
+if (isNotReceivedCmd || (isBatchNextCmd && activeNrSess)) {
+  const numMatch = cleanInput.match(/\b(\d{1,2})\b/);
+  const batchSz = (isBatchNextCmd && numMatch && Number(numMatch[1]) <= 10) ? Number(numMatch[1]) : 5;
+  const report = await processDatamartNotReceivedBatch(
+    from,
+    cleanInput,
+    batchSz,
+    (msg) => sendWhatsApp(from, msg)
+  );
+  return sendWhatsApp(from, report);
 }
 
 // 10. Recovery (Failed & Skipped Recovery)
@@ -14319,16 +14771,18 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
           `• *deposits* ➔ View MoMo & Paystack deposits\n` +
           `• *stats* or *dashboard* ➔ View today's total volume\n` +
           `• *recovery* ➔ Check skipped/failed recovery pipelines\n` +
-          `• *not received* ➔ Customer complaints\n\n` +
+          `• *not received [date]* (e.g. *not received today*, *not received 08/12/2026*) ➔ Checks 5-by-5 on Yello, marks all 5 resolved & returns feedback (then reply *next 5*)\n\n` +
           `💡 To switch back to normal store co-pilot mode anytime, just text: *exit* or *normal mode* or *stony*.`
         );
       }
 
       // ── SWITCH TO FULLY LOCKED-IN SUPPORT MODE (REZOLV & DATAMART) ──
-      const isSupportModeSwitch =
+      const isNotReceivedContext = /\b(?:not\s*received|not\s*recieved|datamart|dm)\b/i.test(cleanInput);
+      const isSupportModeSwitch = !isNotReceivedContext && (
         /\b(?:rezolv|resolv|rezolve|resovl|resolve)\s*(?:mode)?\b/i.test(cleanInput) ||
         /\b(?:support\s*mode|live\s*support(?:\s*mode)?|support\s*desk|customer\s*support\s*mode)\b/i.test(cleanInput) ||
-        /^(?:support|rezolv|resolv|resolve)$/i.test(cleanInput);
+        /^(?:support|rezolv|resolv|resolve)$/i.test(cleanInput)
+      );
 
       const isSpecificRezolvAction =
         /^(?:reply|tell|close\s+ticket|resolve\s+ticket|view\s+ticket|check\s+ticket)\b/i.test(cleanInput) ||
@@ -15698,6 +16152,7 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
           "        NEVER retry orders, NEVER mark orders failed, and NEVER mark chats resolved! NEVER say you cannot reply or don't have a reply button! You dispatch messages directly to the customer's phone via WhatsApp and SMS!\n" +
           "        Output: [EXECUTE_ACTION: {\"type\": \"send_customer_message\", \"target\": \"[CustomerName or RPT ID]\", \"message\": \"[message]\"}].\n" +
           "      - When the owner asks to do a delivery check for any batch or order on DataMart (e.g. 'Do delivery check for 2313443' or 'check batch 2313443'), output [EXECUTE_ACTION: {\"type\": \"datamart_delivery_check\", \"portalOrderId\": \"2313443\"}].\n" +
+          "      - When the owner asks to check DataMart 'Not Received' reports in batches of 5 by date (e.g. 'check not received today', 'not received 8 dec', 'next 5', 'check 5 not received and resolve'), output [EXECUTE_ACTION: {\"type\": \"datamart_not_received_batch\", \"date\": \"today|yesterday|YYYY-MM-DD|all\", \"fromPhone\": \"...\", \"limit\": 5}].\n" +
           "      - When the owner asks to look up a customer on DataMart (e.g. 'check out this customer on DataMart nyakponoah11@gmail.com'), output [EXECUTE_ACTION: {\"type\": \"datamart_search_customer\", \"query\": \"nyakponoah11@gmail.com\"}].\n" +
           "      - When the owner EXPLICITLY asks to retry an order, output [EXECUTE_ACTION: {\"type\": \"datamart_retry_order\", \"orderId\": \"...\"}]. NEVER output this for customer support replies!\n" +
           "      - When the owner EXPLICITLY asks to refund an order, output [EXECUTE_ACTION: {\"type\": \"datamart_refund_order\", \"orderId\": \"...\"}].\n" +
@@ -15710,7 +16165,7 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
           "      - The owner NEVER needs to type rigid commands! Whenever he speaks naturally (e.g. '0541234567 is delivered', 'update 0541234567 order to delivered', 'that order has landed', 'make WS-T5MF7KM delivered', 'put it as failed', 'mark those two orders delivered', 'change the last order to delivered'):\n" +
           "        • For a single or multiple orders by Reference OR Phone Number OR 'latest' (or orders mentioned earlier in chat): Output [EXECUTE_ACTION: {\"type\": \"update_order_status\", \"orders\": [\"WS-...\" or \"054...\" or \"latest\"], \"status\": \"delivered\"}].\n" +
           "        • For all orders of a status at once (e.g. 'all processing orders are delivered', 'put failed orders as delivered'): Output [EXECUTE_ACTION: {\"type\": \"bulk_update_orders\", \"from_status\": \"processing\", \"to_status\": \"delivered\"}].\n" +
-          "  FULL EXECUTIVE AUTHORITY: Whenever the verified owner commands an action, execute it immediately by appending [EXECUTE_ACTION: {\"type\": \"update_order_status\"|\"bulk_update_orders\"|\"update_payment_status\"|\"update_announcement\"|\"update_setting\"|\"retry_order\"|\"resync_order\"|\"send_sms\"|\"broadcast_sms\"|\"toggle_stock\"|\"update_product_price\"|\"resolve_support_chat\"|\"update_service_status\"|\"generate_vouchers\"|\"toggle_free_data\"|\"change_theme_color\"|\"credit_agent\"|\"debit_agent\"|\"set_agent_status\"|\"list_agents\"|\"dispatch_datamart_bundle\"|\"diagnose_system\"|\"fix_all_anomalies\"|\"inspect_codebase\"|\"post_to_channel\"|\"query_boost_balance\"|\"set_boost_provider_markup\"|\"set_all_agents_boost_markup\"|\"query_boost_orders\"|\"datamart_delivery_check\"|\"datamart_search_customer\"|\"datamart_retry_order\"|\"datamart_refund_order\"|\"rezolv_tickets\"|\"rezolv_view_ticket\"|\"rezolv_reply\"|\"rezolv_close\"|\"send_customer_message\", ...}] at the end of your reply.\n" +
+          "  FULL EXECUTIVE AUTHORITY: Whenever the verified owner commands an action, execute it immediately by appending [EXECUTE_ACTION: {\"type\": \"update_order_status\"|\"bulk_update_orders\"|\"update_payment_status\"|\"update_announcement\"|\"update_setting\"|\"retry_order\"|\"resync_order\"|\"send_sms\"|\"broadcast_sms\"|\"toggle_stock\"|\"update_product_price\"|\"resolve_support_chat\"|\"update_service_status\"|\"generate_vouchers\"|\"toggle_free_data\"|\"change_theme_color\"|\"credit_agent\"|\"debit_agent\"|\"set_agent_status\"|\"list_agents\"|\"dispatch_datamart_bundle\"|\"diagnose_system\"|\"fix_all_anomalies\"|\"inspect_codebase\"|\"post_to_channel\"|\"query_boost_balance\"|\"set_boost_provider_markup\"|\"set_all_agents_boost_markup\"|\"query_boost_orders\"|\"datamart_delivery_check\"|\"datamart_not_received_batch\"|\"datamart_search_customer\"|\"datamart_retry_order\"|\"datamart_refund_order\"|\"rezolv_tickets\"|\"rezolv_view_ticket\"|\"rezolv_reply\"|\"rezolv_close\"|\"send_customer_message\", ...}] at the end of your reply.\n" +
           "  Sensitive to security: NEVER output database secrets, raw API tokens, or passwords.\n" +
           "- WHATSAPP FORMATTING RULES (CRITICAL):\n" +
           "  - Use single asterisks *like this* for bold text (NEVER double asterisks **like this**).\n" +
@@ -16686,35 +17141,24 @@ async function handleIncomingWhatsAppMessage(payload, source = "webhook") {
         );
       }
 
-      // Direct Action Command: DataMart Not Received Customer Reports
-      const dmNotReceivedMatch = cmdText.match(/^(?:datamart|dm)\s*not\s*received$/i);
-      if (dmNotReceivedMatch) {
-        const resp = await fetchDatamartSupportEndpoint('/api/support/not-received');
-        const d = resp?.data || resp || {};
-        const reports = Array.isArray(d.reports) ? d.reports : [];
-        const counts = d.counts || {};
+      // Direct Action Command: DataMart "Not Received" 5-by-5 Date Batch Check & Auto-Resolve
+      const isOwnerNotReceivedCmd =
+        /\b(?:not\s*received|not\s*recieved)\b/i.test(cmdText) &&
+        !/\b(?:rezolv|tkt-|customer\s*didn'?t\s*receive|customer\s*says\s*not\s*received)\b/i.test(cmdText);
+      const isOwnerNrNext =
+        pendingAction?.type !== "batch_rezolv_reply" &&
+        /^(?:next|next\s*\d+|another\s*\d+|more|continue|check\s*next\s*\d*)$/i.test(cmdText.trim());
+      const activeOwnerNrSess = isOwnerNrNext ? await getNotReceivedBatchSession(from) : null;
 
-        let out = `⚠️ *DATAMART "NOT RECEIVED" COMPLAINTS*\n\n` +
-          `📊 *Summary:*\n` +
-          `• ⏳ *Pending Investigation:* ${counts.pending || reports.length}\n` +
-          `• ✅ *Resolved:* ${counts.resolved || 0}\n\n`;
-
-        if (reports.length === 0) {
-          out += `_Zero open "Not Received" customer reports right now!_ 🎉\n`;
-        } else {
-          out += `📋 *Recent Customer Complaints:*\n`;
-          reports.slice(0, 5).forEach((rep, idx) => {
-            const num = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"][idx] || `•`;
-            const phone = rep.phoneNumber || rep.phone || "N/A";
-            const net = rep.network || "MTN";
-            const cap = rep.capacity != null ? `${rep.capacity}GB` : "";
-            const time = getTimeAgoGhana(rep.createdAt);
-            out += `${num} *${phone}* (${net} ${cap}) - ${time}\n` +
-              `  Ref: ${rep.orderReference || rep.reference || rep._id}\n`;
-          });
-          out += `\n💡 Reply: *dm search [phone]* to inspect any customer above!`;
-        }
-        return sendWhatsApp(from, out);
+      if (isOwnerNotReceivedCmd || (isOwnerNrNext && activeOwnerNrSess)) {
+        const cleanQuery = cmdText.replace(/^(?:datamart|dm)\s+/i, "").trim();
+        const report = await processDatamartNotReceivedBatch(
+          from,
+          cleanQuery,
+          5,
+          (msg) => sendWhatsApp(from, msg)
+        );
+        return sendWhatsApp(from, report);
       }
 
       // Direct Action Command: DataMart Order Verify
@@ -19785,6 +20229,17 @@ app.post("/api/rezolv-clear-all", async (req, res) => {
   try {
     const { mode = "delete", from = "233547100951" } = req.body || {};
     const summary = await clearAllRezolvActiveTickets(from, mode);
+    return res.json({ ok: true, summary });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message });
+  }
+});
+
+app.post("/api/datamart-not-received-batch", async (req, res) => {
+  try {
+    const { date = "", from = "", to = "", label = "", limit = 5, callerPhone = "233547100951" } = req.body || {};
+    const explicitDate = (from || to) ? { from, to, label: label || from || "Selected Date" } : null;
+    const summary = await processDatamartNotReceivedBatch(callerPhone, date, Number(limit) || 5, null, explicitDate);
     return res.json({ ok: true, summary });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message });
